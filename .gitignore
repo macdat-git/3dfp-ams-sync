@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.tmp
+# config, state and logs live in %APPDATA%dfp-ams-sync, never here; keep anything key-like out too
+printers.json
+settings.json
+.env
+probe_output/

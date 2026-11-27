@@ -1,0 +1,1650 @@
+"""3DFP AMS sync: keep 3dfilamentprofiles.com spool locations in step with Bambu Lab AMS slots.
+
+Mode "dry_run" (the default for a new setup) only logs the 3DFP updates the service decides on, to dryrun.jsonl,
+and applies them to its local copy of the spool list. Mode "live" sends them. The printers are only read (plus the
+standard "pushall" status request). See DESIGN.md for the rules.
+
+  python sync.py run                 watch both printers; log what would be sent (Ctrl+C to stop)
+  python sync.py status              slots, pending departures, open review items, quota
+  python sync.py review              list open review items
+  python sync.py replay FILE...      feed recorded probe captures through the engine (no printer, no API)
+
+Data: %APPDATA%\\3dfp-ams-sync\\ (printers.json, state.json, review.jsonl, dryrun.jsonl, reconcile.json, sync.log)
+"""
+import argparse
+import copy
+import json
+import logging
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from logging.handlers import RotatingFileHandler
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import probe  # noqa: E402  (stdlib MQTT client, config path)
+import match  # noqa: E402  (TLS context with Windows roots, colour difference, API key location)
+
+DATA = probe.CONF_DIR
+log = logging.getLogger("ams-sync")
+
+DEFAULTS = {
+    "mode": "dry_run",           # "live" sends updates to 3DFP; set in printers.json -> "sync": {"mode": "live"}
+    "holding_location": "Shelf: To Review",   # the name 3DFP's API uses (a shelf called "To Review")
+    "grace_seconds": 300,        # a pulled spool waits this long before going to the holding location
+    "confirm_seconds": 600,      # an untagged spool waits this long for you to set it on the screen
+    "remain_wait_seconds": 60,   # after an RFID read, wait this long for the fill level
+    "rfid_max_dE": 3.0,
+    "hand_max_dE": 10.0,
+    "refresh_seconds": 900,      # refresh the spool list (changes only) at most this often, and only on events
+    "quota_low": 150,            # below this, stop refreshing the spool list
+    "quota_stop": 50,            # below this, updates wait in the outbox
+    "notify": True,
+    "auto_create": True,         # a Bambu RFID spool that 3DFP doesn't have is added to 3DFP (catalog lookup + new spool)
+    "external_locations": {  # 3DFP's own names; H2C 254/255 vs Spool 1/2 not verified yet
+        "P2S": {"255": "Printer: P2S, External Spool"},
+        "H2C": {"254": "Printer: H2C, External Spool 1", "255": "Printer: H2C, External Spool 2"},
+    },
+}
+
+
+# =============================================================================== helpers
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def append_jsonl(path, obj):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+
+def hhmmss(t):
+    return time.strftime("%H:%M:%S", time.localtime(t))
+
+
+def _nz(s):
+    s = str(s or "")
+    return s if s.strip("0") else ""
+
+
+def ident(t):
+    """The fields that say which spool a slot holds (fill level and temperatures excluded)."""
+    t = t or {}
+    return {"idx": t.get("tray_info_idx") or "", "type": (t.get("tray_type") or "").upper(),
+            "color": (t.get("tray_color") or "").upper()[:6], "sub": t.get("tray_sub_brands") or "",
+            "tag": _nz(t.get("tag_uid")), "uuid": _nz(t.get("tray_uuid"))}
+
+
+def same_settings(a, b):
+    return bool(a and b) and all(a.get(k) == b.get(k) for k in ("idx", "type", "color"))
+
+
+def same_ident(a, b):
+    return bool(a and b) and same_settings(a, b) and a.get("tag") == b.get("tag")
+
+
+def unit_label(ams_id):
+    return chr(65 + ams_id) if ams_id < 128 else "HT-" + chr(65 + ams_id - 128)
+
+
+def exist_bit(ams_id, slot):
+    return ams_id * 4 + slot if ams_id < 128 else 16 + (ams_id - 128)
+
+
+def describe(sp):
+    if not sp:
+        return "?"
+    return "%s (%s %s %s %s, %sg)" % (sp["short_code"], sp.get("brand"), sp.get("material"),
+                                      sp.get("material_type") or "", sp.get("color"), sp.get("remaining_grams"))
+
+
+# =============================================================================== the Orca plugin's settings
+PLUGIN_MARKER = "ams_sync.json"   # in the plugin's data folder: tells the plugin to show the AMS sync settings
+
+
+def plugin_add_spools():
+    """The plugin's "Add new RFID spools to 3DFP" setting (read every time, so a change applies at once)."""
+    return bool(load_json(match.plugin_settings_path(), {}).get("ams_add_spools", True))
+
+
+def write_plugin_marker(cfg, now):
+    folder = os.path.dirname(match.plugin_settings_path())
+    if not os.path.isdir(folder):
+        return
+    try:
+        save_json(os.path.join(folder, PLUGIN_MARKER), {
+            "service": "3DFP AMS Sync", "mode": cfg.get("mode"), "auto_create": bool(cfg.get("auto_create", True)),
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now))})
+    except OSError as e:
+        log.warning("couldn't write %s for the Orca plugin: %s", PLUGIN_MARKER, e)
+
+
+# =============================================================================== 3DFP
+class Api:
+    def __init__(self):
+        path = match.plugin_settings_path()
+        self.key = (os.environ.get("THREEDFP_API_KEY") or load_json(path, {}).get("api_key") or "").strip()
+        if not self.key:
+            raise SystemExit("No 3DFP API key: set THREEDFP_API_KEY, or save the key in the OrcaSlicer 3DFP plugin (%s)"
+                             % path)
+        self.ctx = match.tls_context()
+        self.remaining = None
+
+    def get(self, path, params=None):
+        url = match.API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.key, "Accept": "application/json",
+                                                   "User-Agent": "3dfp-ams-sync/0.1"})
+        with urllib.request.urlopen(req, timeout=30, context=self.ctx) as r:
+            rem = r.headers.get("X-RateLimit-Remaining")
+            if rem is not None:
+                self.remaining = int(rem)
+            return json.loads(r.read())
+
+    def patch(self, path, body):
+        return self.send("PATCH", path, body)
+
+    def post(self, path, body):
+        return self.send("POST", path, body)
+
+    def send(self, method, path, body):
+        req = urllib.request.Request(match.API + path, data=json.dumps(body).encode("utf-8"), method=method,
+                                     headers={"Authorization": "Bearer " + self.key, "Accept": "application/json",
+                                              "Content-Type": "application/json", "User-Agent": "3dfp-ams-sync/0.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self.ctx) as r:
+                rem = r.headers.get("X-RateLimit-Remaining")
+                if rem is not None:
+                    self.remaining = int(rem)
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            rem = (e.headers or {}).get("X-RateLimit-Remaining")
+            if rem is not None:
+                self.remaining = int(rem)
+            raise
+
+
+class Transient(Exception):
+    """A 3DFP update that should be retried later (network, quota, server error)."""
+
+
+class SpoolStore:
+    """Local copy of /my/spools. In dry run, the updates the engine decides on are applied here only."""
+
+    def __init__(self, api=None, cache_path=None, cfg=None):
+        self.api, self.cache_path, self.cfg = api, cache_path, cfg or DEFAULTS
+        self.by_code, self.as_of, self.last_refresh = {}, None, 0
+
+    def load_file(self, path):
+        data = load_json(path, {})
+        self._set(data.get("data") or [])
+        self.as_of = data.get("as_of")
+
+    def load_full(self):
+        data = self.api.get("/my/spools")
+        self._set(data.get("data") or [])
+        self.as_of, self.last_refresh = data.get("as_of"), time.time()
+        if self.cache_path:
+            save_json(self.cache_path, data)
+        log.info("3DFP: %d spools loaded (quota left %s)", len(self.by_code), self.api.remaining)
+
+    def _set(self, rows):
+        self.by_code = {r["short_code"]: r for r in rows}
+
+    def refresh_if_stale(self, now, force=False):
+        if not self.api or not self.as_of or (not force and now - self.last_refresh < self.cfg["refresh_seconds"]):
+            return
+        if self.api.remaining is not None and self.api.remaining < self.cfg["quota_low"]:
+            log.warning("3DFP quota low (%s left): not refreshing the spool list", self.api.remaining)
+            self.last_refresh = now
+            return
+        try:
+            data = self.api.get("/my/spools", {"updated_since": self.as_of})
+        except Exception as e:
+            log.warning("3DFP refresh failed: %s", e)
+            self.last_refresh = now
+            return
+        for r in data.get("data") or []:
+            self.by_code[r["short_code"]] = r
+        for code in data.get("deleted") or []:
+            self.by_code.pop(code, None)
+        self.as_of, self.last_refresh = data.get("as_of") or self.as_of, now
+        log.info("3DFP: %d spool changes since last refresh (quota left %s)", len(data.get("data") or []),
+                 self.api.remaining)
+
+    def get(self, code):
+        return self.by_code.get(code)
+
+    def at(self, location):
+        loc = (location or "").strip().lower()
+        return [s for s in self.by_code.values() if (s.get("location") or "").strip().lower() == loc
+                and (s.get("remaining_grams") or 0) > 0]
+
+    def all(self):
+        return self.by_code.values()
+
+    def apply(self, op, result=None):
+        sp = self.by_code.get(op["short_code"])
+        if sp and "location" in op:
+            sp["location"] = (result or {}).get("location") or op["location"]
+
+
+class LiveWriter:
+    """Sends update batches to 3DFP in order. Failed batches wait in outbox.json and are retried."""
+    RETRY = [60, 120, 300, 600, 1800]
+
+    def __init__(self, api, data_dir, spools, cfg):
+        self.api, self.spools, self.cfg = api, spools, cfg
+        self.outbox_path = os.path.join(data_dir, "outbox.json")
+        self.sent_path = os.path.join(data_dir, "sent.jsonl")
+        self.outbox = load_json(self.outbox_path, [])
+        self.review = lambda *a, **k: None   # the engine replaces this
+        self.next_try, self.fails, self.warned = 0, 0, set()
+        hold = cfg["holding_location"].strip().lower()
+        self.holding_ok = any((s.get("location") or "").strip().lower() == hold for s in spools.all())
+
+    def _save(self):
+        save_json(self.outbox_path, self.outbox)
+
+    def _once(self, key, message, now):
+        if key not in self.warned:
+            self.warned.add(key)
+            self.review("sync_problem", None, message, now)
+
+    def send(self, ops, why, now):
+        if not ops:
+            return
+        self.outbox.append({"t": hhmmss(now), "why": why, "ops": ops})
+        self._save()
+        log.info("3DFP update queued (%s): %s", why, json.dumps(ops))
+        self.flush(now, force=True)
+
+    def flush(self, now, force=False):
+        while self.outbox and (force or now >= self.next_try):
+            item = self.outbox[0]
+            try:
+                self._deliver(item, now)
+            except Transient as e:
+                self.next_try = now + self.RETRY[min(self.fails, len(self.RETRY) - 1)]
+                self.fails += 1
+                log.warning("3DFP update not sent (%s); %d batch(es) waiting, retry at %s",
+                            e, len(self.outbox), hhmmss(self.next_try))
+                return
+            self.outbox.pop(0)
+            self.fails = 0
+            self._save()
+            force = False
+
+    def _patch(self, ops):
+        if self.api.remaining is not None and self.api.remaining < self.cfg.get("quota_stop", 50):
+            raise Transient("monthly quota nearly used (%s left)" % self.api.remaining)
+        try:
+            return (self.api.patch("/my/spools", ops) or {}).get("data") or []
+        except urllib.error.HTTPError as e:
+            if e.code == 400:   # the batch itself was rejected: don't retry it forever
+                body = e.read().decode("utf-8", "replace")[:300]
+                return [{"short_code": op["short_code"], "error": {"code": "invalid_request", "message": body}}
+                        for op in ops]
+            raise Transient("HTTP %d" % e.code)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise Transient(str(e))
+
+    def _deliver(self, item, now):
+        ops = item["ops"]
+        hold = self.cfg["holding_location"].strip().lower()
+        if not self.holding_ok and any((op.get("location") or "").strip().lower() == hold for op in ops):
+            first = [op for op in ops if (op.get("location") or "").strip().lower() == hold]
+            res = self._patch(first)
+            if any((r.get("error") or {}).get("code") == "invalid_location" for r in res):
+                append_jsonl(self.sent_path, {"t": hhmmss(now), "why": item["why"] + " (holding check)",
+                                              "ops": first, "results": res})
+                self._once("holding", "3DFP has no location named '%s'. Create it in My Locations (no capacity "
+                           "limit); updates are waiting and will be retried." % self.cfg["holding_location"], now)
+                raise Transient("holding location '%s' missing" % self.cfg["holding_location"])
+            self.holding_ok = True
+            self._results(first, res, item, now)
+            ops = [op for op in ops if op not in first]
+            if not ops:
+                return
+        self._results(ops, self._patch(ops), item, now)
+
+    def _results(self, ops, res, item, now):
+        append_jsonl(self.sent_path, {"t": hhmmss(now), "why": item["why"], "ops": ops, "results": res})
+        retry = []
+        for op, r in zip(ops, res):
+            err = r.get("error")
+            if not err:
+                self.spools.apply(op, r)
+                log.info("3DFP updated: %s -> %s", op["short_code"], r.get("location", op.get("location")))
+                continue
+            code, msg = err.get("code"), err.get("message")
+            if code == "location_conflict" and not item.get("retried"):
+                retry.append(op)
+            elif code == "invalid_location":
+                self._once("loc:" + str(op.get("location")), "3DFP has no location named '%s' (needed for %s). "
+                           "Create it in My Locations." % (op.get("location"), op["short_code"]), now)
+            else:
+                self.review("sync_problem", None, "3DFP refused the update for %s (%s): %s %s"
+                            % (op["short_code"], json.dumps(op), code, msg), now, spool=op["short_code"])
+        if retry:
+            item["retried"] = True
+            self.spools.refresh_if_stale(now, force=True)
+            extra, codes = [], {op["short_code"] for op in retry}
+            for op in retry:
+                for q in self.spools.at(op["location"]):
+                    if q["short_code"] not in codes:
+                        extra.append({"short_code": q["short_code"], "location": self.cfg["holding_location"]})
+                        codes.add(q["short_code"])
+                        self.review("replaced", None, "3DFP showed %s in %s, which the printer now uses for %s; "
+                                    "moved to %s." % (describe(q), op["location"], op["short_code"],
+                                                      self.cfg["holding_location"]), now, spool=q["short_code"])
+            self._results(extra + retry, self._patch(extra + retry), item, now)
+
+
+class DryRunWriter:
+    def __init__(self, data_dir, spools, out=None):
+        self.path, self.spools, self.out = os.path.join(data_dir, "dryrun.jsonl"), spools, out
+
+    def send(self, ops, why, now):
+        if not ops:
+            return
+        append_jsonl(self.path, {"t": hhmmss(now), "why": why, "ops": ops})
+        log.info("WOULD SEND to 3DFP (%s):", why)
+        for op in ops:
+            log.info("    %s", json.dumps(op))
+            self.spools.apply(op)
+        if self.out is not None:
+            self.out.append({"why": why, "ops": ops})
+
+
+class SpoolCreator:
+    """Adds a Bambu RFID spool that 3DFP doesn't have: finds its filament in the 3DFP catalog by the AMS's
+    filament code and colour, then creates the spool with its tag and the AMS fill level. 2-4 requests."""
+    BRAND = "bambu-lab"
+
+    def __init__(self, api, spools, cfg, data_dir, dry_run=True):
+        self.api, self.spools, self.cfg, self.dry_run = api, spools, cfg, dry_run
+        self.path = os.path.join(data_dir, "dryrun.jsonl" if dry_run else "sent.jsonl")
+        self.cache = {}   # "idx|COLOR|sub" -> catalog row, so a re-read tag doesn't search again
+        self.enabled = lambda: True   # `run` sets this to the Orca plugin's toggle
+
+    def off_reason(self):
+        try:
+            on = self.enabled()
+        except Exception as e:   # an unreadable settings file doesn't stop the service
+            log.warning("couldn't read the plugin's add-spools setting: %s", e)
+            on = True
+        return "" if on else "turned off in the 3DFP plugin's settings"
+
+    def _search(self, params, pages=1):
+        rows = []
+        for page in range(1, pages + 1):
+            d = self.api.get("/filaments", dict(params, page=page, limit=50))
+            rows += d.get("data") or []
+            if len(d.get("data") or []) < 50:
+                break
+        return rows
+
+    def find_filament(self, iv):
+        """The catalog filament for an RFID tray, or (None, why)."""
+        key = "%s|%s|%s" % (iv["idx"], iv["color"], iv["sub"])
+        if key in self.cache:
+            return self.cache[key], None
+        want = "#" + iv["color"]
+        max_de = self.cfg["rfid_max_dE"]
+
+        def hits(rows):
+            out = [(match.dE(want, r.get("rgb")), r) for r in rows
+                   if r.get("brand_key") == self.BRAND and r.get("bambu_filament_id") == iv["idx"]]
+            return [h for h in out if h[0] <= max_de]
+
+        found = hits(self._search({"q": iv["color"], "brand": self.BRAND}))   # exact colour code first
+        if not found and iv["sub"]:
+            found = hits(self._search({"q": iv["sub"], "brand": self.BRAND}, pages=3))   # the product line
+        if not found:
+            return None, "no %s %s filament near #%s in the 3DFP catalog" % (iv["sub"] or iv["type"], iv["idx"],
+                                                                               iv["color"])
+        sub = iv["sub"].upper()
+        named = [h for h in found if h[1].get("material_type") and h[1]["material_type"].upper() in sub]
+        found = sorted(named or found, key=lambda h: (round(h[0], 1), bool(h[1].get("discontinued"))))
+        if len(found) > 1 and (round(found[0][0], 1), bool(found[0][1].get("discontinued"))) == \
+                (round(found[1][0], 1), bool(found[1][1].get("discontinued"))):
+            return None, "the 3DFP catalog has several matches: %s" % ", ".join(
+                "%s %s (id %s)" % (h[1].get("material_type") or "", h[1].get("color"), h[1]["id"]) for h in found[:4])
+        self.cache[key] = found[0][1]
+        return found[0][1], None
+
+    def create(self, slot, iv, t, in_use, now):
+        """Create the spool in 3DFP (no location: the engine moves it into the slot). Returns (code, how) or (None, why)."""
+        if not (iv["tag"] and iv["idx"] and iv["color"]):
+            return None, "not a Bambu RFID spool"
+        if len(t.get("cols") or []) > 1:
+            return None, "multi-colour spool"
+        if self.api is None:
+            return None, "no 3DFP connection"
+        if self.api.remaining is not None and self.api.remaining < self.cfg["quota_low"]:
+            return None, "3DFP quota low (%s left)" % self.api.remaining
+        try:
+            row, why = self.find_filament(iv)
+        except Exception as e:
+            return None, "catalog search failed (%s)" % e
+        if not row:
+            return None, why
+        name = "%s %s %s %s" % (row.get("brand_name"), row.get("material"), row.get("material_type") or "",
+                                row.get("color"))
+        name = " ".join(name.split())
+        owned = [sp for sp in self.spools.all() if sp.get("filament_id") == row["id"]
+                 and (sp.get("remaining_grams") or 0) > 0 and sp["short_code"] not in in_use]
+        if owned:
+            return None, "it looks like %s (id %s), and you already have %s of that in 3DFP" % (
+                name, row["id"], ", ".join(describe(sp) for sp in owned[:3]))
+        body = {"filament_id": row["id"], "bambu_tag_id": iv["tag"],
+                "notes": "Added by 3DFP AMS sync from the RFID tag read in %s on %s"
+                         % (slot["label"], time.strftime("%Y-%m-%d", time.localtime(now)))}
+        if iv.get("uuid"):
+            body["bambu_spool_id"] = iv["uuid"]
+        rem = t.get("remain")
+        try:
+            tw = float(t.get("tray_weight") or 0)
+        except (TypeError, ValueError):
+            tw = 0
+        if isinstance(rem, int) and rem >= 0 and tw > 0:
+            body["remaining_grams"] = int(round(rem / 100.0 * tw))
+            if body["remaining_grams"] <= 0:
+                return None, "the AMS reports it as empty"
+        if self.dry_run:
+            code = "DRY" + iv["tag"][:6]
+            sp = {"short_code": code, "brand_name": row.get("brand_name"), "material": row.get("material"),
+                  "material_type": row.get("material_type"), "color": row.get("color"), "rgb": row.get("rgb"),
+                  "remaining_grams": body.get("remaining_grams", row.get("nominal_weight") or 1000),
+                  "location": None, "filament_id": row["id"], "bambu_filament_id": row.get("bambu_filament_id")}
+            append_jsonl(self.path, {"t": hhmmss(now), "why": "%s: new spool" % slot["label"], "post": body})
+            log.info("WOULD CREATE in 3DFP: %s", json.dumps(body))
+        else:
+            try:
+                r = self.api.post("/my/spools", body) or {}
+            except urllib.error.HTTPError as e:
+                msg = e.read().decode("utf-8", "replace")[:300]
+                append_jsonl(self.path, {"t": hhmmss(now), "why": "%s: new spool" % slot["label"], "post": body,
+                                         "error": "HTTP %d %s" % (e.code, msg)})
+                return None, "3DFP refused the new spool (HTTP %d %s)" % (e.code, msg)
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                return None, "3DFP unreachable (%s)" % e
+            append_jsonl(self.path, {"t": hhmmss(now), "why": "%s: new spool" % slot["label"], "post": body,
+                                     "result": r})
+            sp = r.get("spool")
+            if not r.get("created") or not sp:
+                return None, "3DFP didn't create it: %s" % json.dumps(r)[:200]
+            code = sp["short_code"]
+        # the shape /my/spools lists, so the rest of the engine sees it like any other spool
+        self.spools.by_code[code] = {
+            "short_code": code, "brand": sp.get("brand_name"), "material": sp.get("material"),
+            "material_type": sp.get("material_type"), "color": sp.get("color"), "rgb": sp.get("rgb"),
+            "remaining_grams": sp.get("remaining_grams"), "location": sp.get("location"),
+            "filament_id": sp.get("filament_id"), "bambu_filament_id": sp.get("bambu_filament_id")}
+        return code, "new spool added to 3DFP (%s, %s g)" % (name, self.spools.by_code[code]["remaining_grams"])
+
+
+class Notifier:
+    PS = ("[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;"
+          "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+          "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+          "$x=$t.GetElementsByTagName('text');$x.Item(0).AppendChild($t.CreateTextNode($env:T1))|Out-Null;"
+          "$x.Item(1).AppendChild($t.CreateTextNode($env:T2))|Out-Null;"
+          "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+          "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')"
+          ".Show([Windows.UI.Notifications.ToastNotification]::new($t))")
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, title, body):
+        if not self.enabled:
+            return
+        try:
+            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", self.PS],
+                             env=dict(os.environ, T1=title[:120], T2=body[:250]),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as e:
+            log.warning("notification failed: %s", e)
+
+
+# =============================================================================== engine
+class PrinterView:
+    def __init__(self, name):
+        self.name, self.ready = name, False
+        self.bits = {"tray_exist_bits": 0, "tray_read_done_bits": 0, "tray_reading_bits": 0}
+        self.units, self.trays, self.ext = {}, {}, {}
+
+
+class Engine:
+    def __init__(self, cfg, spools, writer, notifier, data_dir, dry_run=True, fresh=False):
+        self.cfg, self.spools, self.writer, self.notify = cfg, spools, writer, notifier
+        self.data, self.dry_run = data_dir, dry_run
+        if hasattr(writer, "review"):
+            writer.review = self.review
+        self.state_path = os.path.join(data_dir, "state.json")
+        self.review_path = os.path.join(data_dir, "review.jsonl")
+        self.inbox_path = os.path.join(data_dir, "inbox.jsonl")
+        st = None if fresh else load_json(self.state_path, None)
+        self.first_run = st is None
+        st = st or {}
+        self.slots = st.get("slots", {})
+        self.tags = st.get("tags", {})          # RFID tag_uid -> short code
+        self.learned = st.get("learned", {})    # "idx|COLOR" -> short code (from your review answers)
+        self.review_seq = max(st.get("review_seq", 0), max((i["id"] for i in load_reviews(self.review_path)), default=0))
+        self.inbox_offset = st.get("inbox_offset", 0)
+        self.printers = {}
+        self.reconcile = []
+        self.dirty = False
+        self.reviews_out = None  # list to collect review items (replay/tests)
+        self.creator = None      # SpoolCreator: adds unknown Bambu RFID spools to 3DFP (set by `run`)
+
+    # ---------------------------------------------------------------- persistence
+    def save(self):
+        if self.dirty:
+            save_json(self.state_path, {"slots": self.slots, "tags": self.tags, "learned": self.learned,
+                                        "review_seq": self.review_seq, "inbox_offset": self.inbox_offset})
+            self.dirty = False
+
+    def close_review(self, item_id, how, now):
+        append_jsonl(self.review_path, {"close": item_id, "t": hhmmss(now), "how": how})
+        log.info("review #%s closed: %s", item_id, how)
+
+    def process_inbox(self, now):
+        """Answers from `sync.py review answer/close`, written to inbox.jsonl while the service runs."""
+        try:
+            with open(self.inbox_path, encoding="utf-8") as f:
+                f.seek(self.inbox_offset)
+                lines = f.read()
+                self.inbox_offset = f.tell()
+        except FileNotFoundError:
+            return
+        if not lines.strip():
+            return
+        self.dirty = True
+        items = {i["id"]: i for i in load_reviews(self.review_path)}
+        for line in lines.splitlines():
+            try:
+                a = json.loads(line)
+            except ValueError:
+                continue
+            if a.get("action") == "assign":
+                self._assign_slot(a.get("slot") or "", str(a.get("value") or "").strip(), now)
+                continue
+            item = items.get(a.get("id"))
+            if not item or not item.get("open"):
+                log.warning("inbox: review #%s is not open", a.get("id"))
+                continue
+            if a.get("action") == "close":
+                self.close_review(item["id"], "closed by you", now)
+            elif a.get("action") == "answer":
+                self._answer(item, str(a.get("value") or "").strip(), now)
+
+    def _assign_slot(self, label, code, now):
+        """`sync.py assign SLOT CODE`: you say which spool is in a loaded slot (its RFID tag is learned)."""
+        s = next((x for x in self.slots.values() if x["label"].lower() == label.lower()), None)
+        if not s or not self.spools.get(code):
+            log.warning("assign: unknown slot '%s' or spool '%s'", label, code)
+            return
+        if s["state"] != "OCCUPIED":
+            log.warning("assign: %s is %s, not loaded; nothing done", s["label"], s["state"])
+            return
+        self._assign(s, code, s["values"] or {}, "assigned by you", now, learn_tag=True)
+        for i in load_reviews(self.review_path):  # a pending "which spool is this?" for that slot is answered
+            if i.get("open") and i["kind"] == "unknown_spool" and i.get("slot") == s["label"]:
+                self.close_review(i["id"], "assigned %s" % code, now)
+
+    def _answer(self, item, value, now):
+        if item["kind"] == "unknown_spool":
+            s = next((x for x in self.slots.values() if x["label"] == item["slot"]), None)
+            sp = self.spools.get(value)
+            if not s or not sp:
+                log.warning("review #%s: unknown slot or spool '%s'", item["id"], value)
+                return
+            if s["state"] != "OCCUPIED" or s.get("occupant"):
+                self.close_review(item["id"], "slot changed since; answer ignored", now)
+                return
+            self._assign(s, value, s["values"] or {}, "your answer to review #%d" % item["id"], now,
+                         learn_tag=True)
+            self.close_review(item["id"], "answered: %s" % value, now)
+        elif item.get("spool"):  # replaced / unloaded / conflict: the answer is where the spool now lives
+            self._send([{"short_code": item["spool"], "location": value}], "review #%d answer" % item["id"], now)
+            self.close_review(item["id"], "moved %s to %s" % (item["spool"], value), now)
+        else:
+            self.close_review(item["id"], "acknowledged", now)
+
+    def close_settled(self, now):
+        """Items about a spool sent to the holding location close once it has left it (you shelved it)."""
+        hold = self.cfg["holding_location"].strip().lower()
+        for i in load_reviews(self.review_path):
+            if i.get("open") and i["kind"] in ("replaced", "unloaded") and i.get("spool"):
+                sp = self.spools.get(i["spool"])
+                if sp and (sp.get("location") or "").strip().lower() != hold:
+                    self.close_review(i["id"], "%s is now at %s" % (i["spool"], sp.get("location")), now)
+
+    def review(self, kind, slot, message, now, spool=None, candidates=None, suggest=None):
+        self.review_seq += 1
+        item = {"id": self.review_seq, "t": hhmmss(now), "kind": kind, "slot": slot["label"] if slot else None,
+                "message": message, "spool": spool, "candidates": candidates or [], "suggest": suggest,
+                "dry_run": self.dry_run, "open": True}
+        append_jsonl(self.review_path, item)
+        if self.reviews_out is not None:
+            self.reviews_out.append(item)
+        log.info("REVIEW #%d [%s] %s", item["id"], kind, message)
+        self.notify(("[dry run] " if self.dry_run else "") + "3DFP sync: " + (slot["label"] if slot else "review"),
+                    message)
+        self.dirty = True
+
+    # ---------------------------------------------------------------- slots
+    def _slot_keys(self, pv):
+        keys = []
+        for uid in sorted(pv.units):
+            for n in range(pv.units[uid]):
+                keys.append(("ams", uid, n))
+        ext_cfg = (self.cfg.get("external_locations") or {}).get(pv.name) or {}
+        for eid in sorted(pv.ext):
+            if str(eid) in ext_cfg:
+                keys.append(("ext", eid, None))
+        return keys
+
+    def _key(self, pv, kind, a, b):
+        return "%s|%s|%s" % (pv.name, kind, a if kind == "ext" else "%d|%d" % (a, b))
+
+    def _new_slot(self, pv, kind, a, b):
+        if kind == "ams":
+            label = "%s AMS %s-%d" % (pv.name, unit_label(a), b + 1)
+            loc = "Printer: %s, AMS: %s-%d" % (pv.name, unit_label(a), b + 1)
+        else:
+            label = "%s External %s" % (pv.name, a)
+            loc = self.cfg["external_locations"][pv.name][str(a)]
+        return {"label": label, "location": loc, "kind": kind, "state": "EMPTY", "occupant": None,
+                "confirmed": False, "values": None, "departing": None, "t_insert": None, "t_done": None,
+                "t_await": None, "pending_setting": None}
+
+    def _current(self, pv, kind, a, b):
+        if kind == "ext":
+            t = pv.ext.get(a) or {}
+            return bool(t.get("tray_type")), False, True, t
+        bit = exist_bit(a, b)
+        present = bool(pv.bits["tray_exist_bits"] >> bit & 1)
+        reading = bool(pv.bits["tray_reading_bits"] >> bit & 1)
+        done = bool(pv.bits["tray_read_done_bits"] >> bit & 1)
+        return present, reading, done, pv.trays.get((a, b)) or {}
+
+    # ---------------------------------------------------------------- input
+    def on_message(self, printer, msg, now):
+        pr = msg.get("print") if isinstance(msg, dict) else None
+        if not isinstance(pr, dict):
+            return
+        pv = self.printers.setdefault(printer, PrinterView(printer))
+        if pr.get("command") == "ams_filament_setting" and str(pr.get("result", "success")).lower() == "success":
+            if pv.ready:
+                self._on_setting(pv, pr, now)
+            return
+        ams = pr.get("ams")
+        full = False
+        if isinstance(ams, dict) and isinstance(ams.get("ams"), list) and "tray_exist_bits" in ams:
+            full = True
+            for k in pv.bits:
+                if k in ams:
+                    pv.bits[k] = int(str(ams[k]), 16)
+            listed = set()
+            for u in ams["ams"]:
+                uid = int(u.get("id"))
+                pv.units[uid] = 1 if uid >= 128 else 4
+                for t in u.get("tray") or []:
+                    key = (uid, int(t.get("id")))
+                    listed.add(key)
+                    pv.trays.setdefault(key, {}).update(t)
+            # a full status lists every loaded slot: forget the rest, so a pulled spool's values can't be
+            # mistaken for the next spool's while the printer is still reading it
+            for key in [k for k in pv.trays if k not in listed]:
+                del pv.trays[key]
+        ext = pr.get("vir_slot")
+        if isinstance(pr.get("vt_tray"), dict):
+            ext = [pr["vt_tray"]]
+        for t in ext or []:
+            if isinstance(t, dict) and "id" in t:
+                pv.ext.setdefault(int(t["id"]), {}).update(t)
+        if not full:
+            return
+        if not pv.ready:
+            pv.ready = True
+            self._on_ready(pv, now)
+        self.step_printer(pv, now)
+
+    def tick(self, now):
+        for pv in self.printers.values():
+            if pv.ready:
+                self.step_printer(pv, now)
+        self.process_inbox(now)
+        if hasattr(self.writer, "flush"):
+            self.writer.flush(now)
+        if not self.dry_run and self.spools.last_refresh > getattr(self, "_settled_at", 0):
+            self._settled_at = self.spools.last_refresh
+            self.close_settled(now)
+        self.save()
+
+    # ---------------------------------------------------------------- first status / first run
+    def _on_ready(self, pv, now):
+        new = 0
+        for kind, a, b in self._slot_keys(pv):
+            key = self._key(pv, kind, a, b)
+            if key in self.slots:
+                continue
+            s = self._new_slot(pv, kind, a, b)
+            present, _, _, t = self._current(pv, kind, a, b)
+            iv = ident(t)
+            there = self.spools.at(s["location"])
+            occ = there[0]["short_code"] if there else None
+            s.update(state="OCCUPIED" if present else "EMPTY", occupant=occ if present else None,
+                     values=iv if present else None)
+            fits = bool(present and there and self._fits(iv, there[0]))
+            s["confirmed"] = fits
+            if not present and there:
+                s["departing"] = None
+                self.reconcile.append({"slot": s["label"], "printer": "empty", "threedfp": describe(there[0]),
+                                       "suggest": "%s -> %s" % (there[0]["short_code"], self.cfg["holding_location"])})
+            elif present and not fits:
+                self.reconcile.append({"slot": s["label"],
+                                       "printer": "%s %s #%s %s" % (iv["type"], iv["sub"] or iv["idx"], iv["color"],
+                                                                    "RFID" if iv["tag"] else "set by hand"),
+                                       "threedfp": describe(there[0]) if there else "nothing"})
+            self.slots[key] = s
+            new += 1
+        if new:
+            self.dirty = True
+            log.info("%s: %d slots added to the sync state%s", pv.name, new,
+                     " (%d disagree with 3DFP: see reconcile.json)" % len(self.reconcile) if self.reconcile else "")
+            if self.reconcile:
+                path = os.path.join(self.data, "reconcile.json")
+                old = [r for r in load_json(path, []) if r["slot"] not in {x["slot"] for x in self.reconcile}]
+                save_json(path, old + self.reconcile)
+                self.reconcile = []
+
+    def _fits(self, iv, sp, max_de=12.0):
+        mat = (sp.get("material") or "").upper()
+        if iv["type"] and mat and not (mat == iv["type"] or mat.startswith(iv["type"])):
+            return False
+        return match.dE("#" + iv["color"], sp.get("rgb")) < max_de
+
+    # ---------------------------------------------------------------- per-slot state machine
+    def step_printer(self, pv, now):
+        for kind, a, b in self._slot_keys(pv):
+            key = self._key(pv, kind, a, b)
+            s = self.slots.get(key)
+            if s is None:
+                continue
+            self._step(pv, s, kind, a, b, now)
+
+    def _step(self, pv, s, kind, a, b, now):
+        d = s.get("departing")
+        # a slot still identifying its new spool may turn out to hold the same one: its departure waits
+        if d and now >= d["deadline"] and s["state"] not in ("READING", "AWAITING"):
+            s["departing"] = None
+            self.dirty = True
+            if d.get("code"):
+                sp = self.spools.get(d["code"])
+                self._send([self._to_holding(d["code"])], "unloaded from %s" % s["label"], now)
+                self.review("unloaded", s, "%s was unloaded from %s and not seen in another slot; moved to %s."
+                            % (describe(sp), s["label"], self.cfg["holding_location"]), now, spool=d["code"])
+        present, reading, done, t = self._current(pv, kind, a, b)
+        iv = ident(t)
+        st = s["state"]
+        if kind == "ext":
+            self._step_ext(s, present, iv, t, now)
+            return
+        if not present:
+            if st != "EMPTY":
+                self._pull(s, now)
+            return
+        if st == "EMPTY":
+            s.update(state="READING", t_insert=now, t_done=None)
+            self.dirty = True
+            log.info("%s: spool inserted, waiting for the RFID read", s["label"])
+            st = "READING"
+        if st == "READING":
+            listed = kind == "ams" and (a, b) in pv.trays  # the printer reports the slot again only once it's read
+            if s["t_done"] is None and ((done and not reading and listed and now - s["t_insert"] >= 2)
+                                        or now - s["t_insert"] > 90):
+                s["t_done"] = now
+            if s["t_done"] is None:
+                return
+            if iv["tag"]:
+                rem = t.get("remain")
+                if (isinstance(rem, int) and rem >= 0) or now - s["t_done"] > self.cfg["remain_wait_seconds"]:
+                    self._resolve_rfid(s, iv, t, now)
+            else:
+                s.update(state="AWAITING", t_await=now + self.cfg["confirm_seconds"], values=iv)
+                self.dirty = True
+                log.info("%s: no RFID tag; printer restored %s %s #%s. Waiting up to %ds for you to set it.",
+                         s["label"], iv["type"], iv["idx"], iv["color"], self.cfg["confirm_seconds"])
+                if s.get("pending_setting"):
+                    self._resolve_hand(s, ident(s.pop("pending_setting")), now, "set on the printer")
+            return
+        if st == "AWAITING":
+            if not same_settings(iv, s["values"]):
+                self._resolve_hand(s, iv, now, "settings changed")
+            elif now >= s["t_await"]:
+                self._await_timeout(s, iv, now)
+            return
+        if st == "OCCUPIED" and s["values"] is not None and (iv["type"] or iv["tag"]):
+            if iv["tag"] and iv["tag"] != s["values"].get("tag"):
+                # a different tag without a pull in between: treat as a swap and wait for the fill level as usual
+                log.info("%s: RFID tag changed in place", s["label"])
+                self._pull(s, now)
+                s.update(state="READING", t_insert=now - 2, t_done=now)
+            elif not iv["tag"] and not s["values"].get("tag") and not same_settings(iv, s["values"]):
+                # right after an on-screen setting, reports can still carry the old values for a moment
+                if now - (s.get("t_set") or 0) >= 20:
+                    self._resolve_hand(s, iv, now, "slot edited")
+
+    def _step_ext(self, s, present, iv, t, now):
+        if present and not same_settings(iv, s.get("values")):
+            self._resolve_hand(s, iv, now, "external spool set")
+        elif not present and s["state"] == "OCCUPIED":
+            self._pull(s, now)
+
+    def _pull(self, s, now):
+        if s["state"] == "OCCUPIED":
+            if s.get("departing") and s["departing"].get("code"):  # an earlier pull still pending
+                old = s["departing"]["code"]
+                self._send([self._to_holding(old)], "unloaded from %s" % s["label"], now)
+            s["departing"] = {"code": s.get("occupant"), "deadline": now + self.cfg["grace_seconds"],
+                              "values": s.get("values"), "confirmed": s.get("confirmed")}
+            log.info("%s: pulled (%s); %ds before it goes to %s", s["label"],
+                     describe(self.spools.get(s["occupant"])) if s.get("occupant") else "spool not identified",
+                     self.cfg["grace_seconds"], self.cfg["holding_location"])
+        else:
+            log.info("%s: pulled again before it was identified", s["label"])
+        s.update(state="EMPTY", occupant=None, confirmed=False, t_insert=None, t_done=None, t_await=None,
+                 pending_setting=None)
+        self.dirty = True
+
+    def _on_setting(self, pv, pr, now):
+        try:
+            ams_id, slot_id = int(pr.get("ams_id")), int(pr.get("slot_id", pr.get("tray_id")))
+        except (TypeError, ValueError):
+            return
+        if ams_id >= 254:
+            return  # external holders are handled from their reported settings
+        s = self.slots.get(self._key(pv, "ams", ams_id, slot_id))
+        if not s:
+            return
+        vals = ident({"tray_info_idx": pr.get("tray_info_idx"), "tray_type": pr.get("tray_type"),
+                      "tray_color": pr.get("tray_color")})
+        log.info("%s: set on the printer: %s %s #%s", s["label"], vals["type"], vals["idx"], vals["color"])
+        s["t_set"] = now
+        if s["state"] == "AWAITING":
+            self._resolve_hand(s, vals, now, "set on the printer")
+        elif s["state"] == "READING":
+            s["pending_setting"] = {"tray_info_idx": vals["idx"], "tray_type": vals["type"], "tray_color": vals["color"]}
+        elif s["state"] == "OCCUPIED" and not (s["values"] or {}).get("tag") and not same_settings(vals, s["values"]):
+            self._resolve_hand(s, vals, now, "slot edited")
+
+    # ---------------------------------------------------------------- identification
+    def _in_use(self, exclude):
+        return {x["occupant"] for x in self.slots.values()
+                if x is not exclude and x["state"] == "OCCUPIED" and x.get("occupant")}
+
+    def _candidates(self, iv, rfid, slot):
+        in_use = self._in_use(slot)
+        max_de = self.cfg["rfid_max_dE"] if rfid else self.cfg["hand_max_dE"]
+        out = []
+        for sp in self.spools.all():
+            if (sp.get("remaining_grams") or 0) <= 0 or sp["short_code"] in in_use:
+                continue
+            mat = (sp.get("material") or "").upper()
+            if iv["type"] and mat and not (mat == iv["type"] or mat.startswith(iv["type"])):
+                continue
+            de = match.dE("#" + iv["color"], sp.get("rgb"))
+            if de <= max_de:
+                out.append((de, sp))
+        if rfid:
+            sub = iv["sub"].upper()
+            narrowed = [c for c in out if c[1].get("material_type") and c[1]["material_type"].upper() in sub]
+            out = narrowed or out
+            fid = [c for c in out if c[1].get("bambu_filament_id") == iv["idx"]]
+            out = fid or out
+        elif out and iv["idx"]:
+            # a hand-set slot's filament code (e.g. GFA01 = Bambu PLA Matte) narrows the list when it matches
+            # spools at least about as well by colour; third-party spools set as a generic Bambu type are kept
+            fid = [c for c in out if c[1].get("bambu_filament_id") == iv["idx"]]
+            if fid and min(c[0] for c in fid) <= min(c[0] for c in out) + 2:
+                out = fid
+        out.sort(key=lambda c: c[0])
+        return out
+
+    def _resolve_rfid(self, s, iv, t, now, how_prefix=""):
+        self.spools.refresh_if_stale(now)
+        code, how, confirmed = None, None, True
+        for x in self.slots.values():
+            d = x.get("departing")
+            if d and d.get("values") and d["values"].get("tag") == iv["tag"]:
+                if not d.get("code"):
+                    if x is s:  # same unidentified spool back
+                        s["departing"] = None
+                        s.update(state="OCCUPIED", values=iv, occupant=None, confirmed=False)
+                        self.dirty = True
+                        log.info("%s: same spool back (tag %s), still not identified", s["label"], iv["tag"])
+                        return
+                    continue
+                code, confirmed = d["code"], d.get("confirmed", True)
+                how = "same spool back" if x is s else "moved from %s" % x["label"]
+                break
+        if not code and iv["tag"] in self.tags and self.tags[iv["tag"]] in self.spools.by_code:
+            code, how = self.tags[iv["tag"]], "known RFID tag"
+        cands, not_added = [], ""
+        if not code:
+            cands = self._candidates(iv, True, s)
+            code, how = self._pick_rfid(cands, iv, t)
+        off = self.creator.off_reason() if self.creator and not code and not cands else ""
+        if off:
+            not_added = "; not added to 3DFP automatically: " + off
+        elif not code and not cands and self.creator and self.cfg.get("auto_create", True):
+            new, how = self.creator.create(s, iv, t, self._in_use(s), now)
+            if new:
+                code = new
+                self.tags[iv["tag"]] = new   # the new spool already carries the tag
+                sp = self.spools.get(new)
+                self.notify(("[dry run] " if self.dry_run else "") + "3DFP sync: " + s["label"],
+                            "New spool %s added to 3DFP: %s" % (new, describe(sp)))
+            else:
+                not_added = "; not added to 3DFP automatically: " + how
+                log.info("%s: spool not added automatically: %s", s["label"], how)
+        if code:
+            # a tag is only written to a spool we're sure of: not to a first-run occupant that didn't match the printer
+            self._assign(s, code, iv, how_prefix + how, now, learn_tag=confirmed, confirmed=confirmed)
+        else:
+            self._unidentified(s, iv, now, "RFID %s %s %s #%s, %s%%%s" % (
+                iv["tag"], iv["sub"] or iv["type"], iv["idx"], iv["color"], t.get("remain"), not_added), cands)
+
+    def _pick_rfid(self, cands, iv, t):
+        if len(cands) == 1:
+            return cands[0][1]["short_code"], "only matching spool"
+        rem, tw = t.get("remain"), t.get("tray_weight")
+        try:
+            tw = float(tw)
+        except (TypeError, ValueError):
+            tw = 0
+        if len(cands) > 1 and isinstance(rem, int) and rem >= 0 and tw > 0:
+            exp = rem / 100.0 * tw
+            ranked = sorted(cands, key=lambda c: abs((c[1].get("remaining_grams") or 0) - exp))
+            d0 = abs((ranked[0][1].get("remaining_grams") or 0) - exp)
+            d1 = abs((ranked[1][1].get("remaining_grams") or 0) - exp)
+            if d0 <= 0.15 * tw and d1 - d0 >= 0.2 * tw:
+                return ranked[0][1]["short_code"], "closest weight (%d g expected from %d%%)" % (exp, rem)
+        return None, None
+
+    def _resolve_hand(self, s, iv, now, source):
+        self.spools.refresh_if_stale(now)
+        occ = self.spools.get(s.get("occupant")) if s["state"] == "OCCUPIED" and s.get("occupant") else None
+        if occ and self._fits(iv, occ, self.cfg["hand_max_dE"]):
+            # settings corrected on the printer for the spool already there (no pull): keep it
+            s.update(values=iv, confirmed=True)
+            self.dirty = True
+            log.info("%s: %s; still %s", s["label"], source, describe(occ))
+            return
+        code, how, confirmed = None, None, True
+        d = s.get("departing")
+        if d and same_settings(iv, d.get("values")):
+            if not d.get("code"):
+                s["departing"] = None
+                s.update(state="OCCUPIED", values=iv, occupant=None, confirmed=False)
+                self.dirty = True
+                log.info("%s: same settings as before the pull (%s); spool still not identified", s["label"], source)
+                return
+            code, how, confirmed = d["code"], "same spool back (%s, same settings)" % source, d.get("confirmed", True)
+        if not code:
+            moved = [x for x in self.slots.values() if x is not s and x.get("departing") and x["departing"].get("code")
+                     and not x["departing"]["values"].get("tag") and same_settings(iv, x["departing"]["values"])]
+            if len(moved) == 1:
+                code, how = moved[0]["departing"]["code"], "moved from %s (%s)" % (moved[0]["label"], source)
+        key = "%s|%s" % (iv["idx"], iv["color"])
+        if not code and key in self.learned and self.learned[key] in self.spools.by_code:
+            code, how = self.learned[key], "your earlier answer for %s #%s" % (iv["idx"], iv["color"])
+        cands = []
+        if not code:
+            cands = self._candidates(iv, False, s)
+            if len(cands) == 1 or (len(cands) > 1 and cands[0][0] < 2 and cands[1][0] >= 5):
+                code, how = cands[0][1]["short_code"], "best colour match, dE %.1f (%s)" % (cands[0][0], source)
+        if code:
+            self._assign(s, code, iv, how, now, learn_tag=False, confirmed=confirmed)
+        else:
+            self._unidentified(s, iv, now, "%s %s #%s (%s)" % (iv["type"], iv["idx"], iv["color"], source), cands)
+
+    def _await_timeout(self, s, iv, now):
+        d = s.get("departing")
+        if d and same_settings(iv, d.get("values")):
+            self._resolve_hand(s, iv, now, "not set within %ds; settings unchanged" % self.cfg["confirm_seconds"])
+            return
+        cands = self._candidates(iv, False, s)
+        self._unidentified(s, iv, now, "%s %s #%s, never set on the printer" % (iv["type"], iv["idx"], iv["color"]),
+                           cands)
+
+    # ---------------------------------------------------------------- outcomes
+    def _to_holding(self, code):
+        return {"short_code": code, "location": self.cfg["holding_location"]}
+
+    def _send(self, ops, why, now):
+        self.writer.send(ops, why, now)
+
+    def _displace(self, s, keep, now, why):
+        """Ops that clear slot s for spool `keep`: the spool that left it, an old occupant, 3DFP's idea of it."""
+        ops, gone = [], set()
+        d = s.get("departing")
+        if d and d.get("code") and d["code"] != keep:
+            ops.append(self._to_holding(d["code"]))
+            gone.add(d["code"])
+            self.review("replaced", s, "%s was replaced in %s by %s; moved to %s." % (
+                describe(self.spools.get(d["code"])), s["label"], why, self.cfg["holding_location"]), now, spool=d["code"])
+        s["departing"] = None
+        if s["state"] == "OCCUPIED" and s.get("occupant") and s["occupant"] != keep and s["occupant"] not in gone:
+            ops.append(self._to_holding(s["occupant"]))
+            gone.add(s["occupant"])
+            self.review("replaced", s, "%s was replaced in %s by %s; moved to %s." % (
+                describe(self.spools.get(s["occupant"])), s["label"], why, self.cfg["holding_location"]), now,
+                spool=s["occupant"])
+        for q in self.spools.at(s["location"]):
+            c = q["short_code"]
+            if c != keep and c not in gone:
+                ops.append(self._to_holding(c))
+                gone.add(c)
+                self.review("replaced", s, "3DFP showed %s in %s, but the printer now has %s there; moved to %s."
+                            % (describe(q), s["label"], why, self.cfg["holding_location"]), now, spool=c)
+        return ops
+
+    def _assign(self, s, code, iv, how, now, learn_tag, confirmed=True):
+        sp = self.spools.get(code)
+        for x in self.slots.values():  # the spool's own departure (same spool back / move) is cancelled
+            d = x.get("departing")
+            if x is not s and d and d.get("code") == code:
+                x["departing"] = None
+            if x is not s and x["state"] == "OCCUPIED" and x.get("occupant") == code:
+                x.update(occupant=None, confirmed=False)
+                self.review("conflict", x, "%s is now in %s, but the sync thought it was in %s." % (
+                    describe(sp), s["label"], x["label"]), now, spool=code)
+        ops = self._displace(s, code, now, describe(sp))
+        op = {"short_code": code, "location": s["location"]}
+        if learn_tag and iv.get("tag") and self.tags.get(iv["tag"]) != code:
+            op["bambu_tag_id"] = iv["tag"]
+            if iv.get("uuid"):
+                op["bambu_spool_id"] = iv["uuid"]
+            self.tags[iv["tag"]] = code
+        if ((sp or {}).get("location") or "").strip().lower() != s["location"].lower() or len(op) > 2:
+            ops.append(op)
+        s.update(state="OCCUPIED", occupant=code, confirmed=confirmed, values=iv, t_insert=None, t_done=None,
+                 t_await=None, pending_setting=None)
+        self.dirty = True
+        log.info("%s: %s -> %s", s["label"], describe(sp), how)
+        self._send(ops, "%s: %s, %s" % (s["label"], code, how), now)
+
+    def _unidentified(self, s, iv, now, what, cands):
+        ops = self._displace(s, None, now, "an unidentified spool")
+        s.update(state="OCCUPIED", occupant=None, confirmed=False, values=iv, t_insert=None, t_done=None,
+                 t_await=None, pending_setting=None)
+        self.dirty = True
+        top = [c[1]["short_code"] for c in cands[:8]]
+        self.review("unknown_spool", s, "Which spool is in %s? %s. %d possible: %s" % (
+            s["label"], what, len(cands), ", ".join(describe(c[1]) for c in cands[:4]) + (" ..." if len(cands) > 4 else "")
+            if cands else "none in 3DFP"), now, candidates=top)
+        self._send(ops, "%s: unidentified spool" % s["label"], now)
+
+
+# =============================================================================== running
+def setup_logging(data_dir, console=True):
+    os.makedirs(data_dir, exist_ok=True)
+    log.setLevel(logging.INFO)
+    for h in list(log.handlers):
+        h.close()
+        log.removeHandler(h)
+    fh = RotatingFileHandler(os.path.join(data_dir, "sync.log"), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    log.addHandler(fh)
+    if console and sys.stdout is not None:  # pythonw (the logon task) has no console
+        ch = logging.StreamHandler(sys.stdout)
+        ch.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+        log.addHandler(ch)
+
+
+def load_cfg():
+    conf = probe.load_conf()
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg.update(conf.get("sync") or {})
+    return conf.get("printers") or [], cfg
+
+
+def printer_thread(p, q, stop):
+    name, backoff = p.get("name") or p.get("serial"), 5
+    while not stop.is_set():
+        try:
+            m = probe.Mqtt(p["ip"], "bblp", p["access_code"])
+            m.subscribe("device/%s/report" % p["serial"])
+            m.publish("device/%s/request" % p["serial"], {"pushing": {"sequence_id": "1", "command": "pushall"}})
+            log.info("%s: connected", name)
+            backoff = 5
+            for topic, msg in m.messages(time.time() + 10 * 365 * 86400):
+                if stop.is_set():
+                    break
+                if msg is not None:
+                    q.put((name, msg))
+            m.close()
+        except Exception as e:
+            log.warning("%s: connection problem (%s); retrying in %ds", name, e, backoff)
+            stop.wait(backoff)
+            backoff = min(backoff * 2, 120)
+
+
+def single_instance():
+    """Hold a lock on run.lock for the life of the process; a second `run` exits instead of doubling up."""
+    import msvcrt
+    os.makedirs(DATA, exist_ok=True)
+    fh = open(os.path.join(DATA, "run.lock"), "a+")
+    fh.seek(0)
+    try:
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        log.warning("Another sync.py run is already active; exiting.")
+        sys.exit(0)
+    return fh
+
+
+def lock_held():
+    import msvcrt
+    path = os.path.join(DATA, "run.lock")
+    if not os.path.exists(path):
+        return False
+    with open(path, "a+") as fh:
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return True
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    return False
+
+
+def make_writer(cfg, api, spools):
+    if cfg.get("mode") == "live":
+        return LiveWriter(api, DATA, spools, cfg)
+    return DryRunWriter(DATA, spools)
+
+
+def cmd_run(args):
+    printers, cfg = load_cfg()
+    setup_logging(DATA)
+    _lock = single_instance()  # noqa: F841  (kept open until exit)
+    if not printers:
+        raise SystemExit("No printers in %s" % probe.CONF)
+    api = Api()
+    spools = SpoolStore(api, os.path.join(DATA, "spools_full.json"), cfg)
+    spools.load_full()
+    live = cfg.get("mode") == "live"
+    eng = Engine(cfg, spools, make_writer(cfg, api, spools), Notifier(cfg["notify"]), DATA, dry_run=not live)
+    if cfg.get("auto_create", True):
+        eng.creator = SpoolCreator(api, spools, cfg, DATA, dry_run=not live)
+        eng.creator.enabled = plugin_add_spools
+    write_plugin_marker(cfg, time.time())
+    log.info("%s %s", "LIVE: updates are sent to 3DFP." if live else "DRY RUN: nothing will be sent to 3DFP.",
+             "First run: slots will be compared with 3DFP." if eng.first_run else "Continuing from saved state.")
+    q, stop = queue.Queue(), threading.Event()
+    for p in printers:
+        threading.Thread(target=printer_thread, args=(p, q, stop), daemon=True).start()
+    try:
+        while True:
+            try:
+                name, msg = q.get(timeout=1)
+                eng.on_message(name, msg, time.time())
+            except queue.Empty:
+                pass
+            eng.tick(time.time())
+    except KeyboardInterrupt:
+        log.info("stopping")
+    finally:
+        stop.set()
+        eng.dirty = True
+        eng.save()
+
+
+# =============================================================================== rescan
+def scan_printers(printers, timeout=30):
+    """One full status message per printer (fresh connection + pushall)."""
+    out = {}
+    for p in printers:
+        name = p.get("name") or p.get("serial")
+        m = probe.Mqtt(p["ip"], "bblp", p["access_code"])
+        try:
+            m.subscribe("device/%s/report" % p["serial"])
+            m.publish("device/%s/request" % p["serial"], {"pushing": {"sequence_id": "1", "command": "pushall"}})
+            for topic, msg in m.messages(time.time() + timeout):
+                ams = ((msg or {}).get("print") or {}).get("ams")
+                if isinstance(ams, dict) and isinstance(ams.get("ams"), list) and "tray_exist_bits" in ams:
+                    out[name] = msg
+                    break
+        finally:
+            m.close()
+        if name not in out:
+            raise SystemExit("%s sent no full status within %ds" % (name, timeout))
+    return out
+
+
+def iv_text(iv, t=None):
+    if not iv:
+        return "empty"
+    rem = (t or {}).get("remain")
+    kind = "set by hand"
+    if iv["tag"]:
+        kind = "RFID %s%%" % rem if isinstance(rem, int) and rem >= 0 else "RFID"
+    return "%s %s #%s %s" % (iv["type"], iv["sub"] or iv["idx"], iv["color"], kind)
+
+
+def build_plan(eng):
+    """Decide, for every slot, which 3DFP spool should be there. Rows that can't be decided get status 'choose'."""
+    sp = eng.spools
+    slots = eng.slots
+    for s in slots.values():           # first-run occupants that don't match the printer are up for grabs
+        if not s["confirmed"]:
+            s["occupant"] = None
+    taken = {s["occupant"] for s in slots.values() if s["confirmed"] and s.get("occupant")}
+
+    def raw(key):
+        parts = key.split("|")
+        pv = eng.printers[parts[0]]
+        if parts[1] == "ext":
+            return pv.ext.get(int(parts[2])) or {}
+        return pv.trays.get((int(parts[2]), int(parts[3]))) or {}
+
+    rows = []
+    order = sorted(slots.items(), key=lambda kv: (0 if (kv[1]["values"] or {}).get("tag") else 1, kv[1]["label"]))
+    for key, s in order:
+        there = [q["short_code"] for q in sp.at(s["location"])]
+        present = s["state"] == "OCCUPIED"
+        iv = s["values"] if present else None
+        t = raw(key)
+        row = {"key": key, "slot": s["label"], "location": s["location"], "printer": iv_text(iv, t),
+               "there": there, "pick": None, "how": "", "status": "ok", "choices": [], "identical": False,
+               "tag": (iv or {}).get("tag") or "", "uuid": (iv or {}).get("uuid") or ""}
+        if not present:
+            row.update(status="clear" if there else "ok", how="slot is empty")
+        elif s["confirmed"]:
+            row.update(pick=s["occupant"], how="matches")
+            if len(there) > 1:
+                row["status"] = "clear"
+        else:
+            rfid = bool(iv["tag"])
+            cands = [c for c in eng._candidates(iv, rfid, s) if c[1]["short_code"] not in taken]
+            pick, how = None, None
+            if rfid and iv["tag"] in eng.tags and eng.tags[iv["tag"]] not in taken:
+                pick, how = eng.tags[iv["tag"]], "known RFID tag"
+            elif rfid:
+                pick, how = eng._pick_rfid(cands, iv, t)
+            elif len(cands) == 1 or (len(cands) > 1 and cands[0][0] < 2 and cands[1][0] >= 5):
+                pick, how = cands[0][1]["short_code"], "best colour match, dE %.1f" % cands[0][0]
+            if pick:
+                taken.add(pick)
+                row.update(status="clear", pick=pick, how=how)
+            else:
+                codes = [c[1]["short_code"] for c in cands]
+                fids = {c[1].get("filament_id") for c in cands}
+                row.update(status="choose", choices=codes, how="%d possible spools" % len(cands),
+                           identical=len(codes) > 1 and len(fids) == 1)
+        rows.append(row)
+    rows.sort(key=lambda r: r["slot"])
+    for n, r in enumerate(rows, 1):
+        r["n"] = n
+    return rows
+
+
+def plan_ops(rows, choices, any_identical, hold):
+    """-> (ops, decided {key: (code|None, applied)}). Holding moves come first, so slots are free for placements."""
+    used, decided, errors = set(), {}, []
+    for r in rows:
+        if r["status"] != "choose" and r.get("pick"):
+            used.add(r["pick"])
+    for r in rows:
+        c = choices.get(r["n"])
+        pick, applied = r.get("pick"), r["status"] in ("ok", "clear")
+        if r["status"] == "choose":
+            if c == "keep":
+                pick, applied = (r["there"][0] if r["there"] else None), True
+            elif c == "none":
+                pick, applied = None, True
+            elif c:
+                pick, applied = c, True
+            elif any_identical and r["identical"]:
+                pick = next((x for x in r["choices"] if x not in used), None)
+                applied = pick is not None
+            else:
+                pick, applied = None, False
+            if pick and pick in used:
+                errors.append("row %d: %s is already used for another slot" % (r["n"], pick))
+            if pick:
+                used.add(pick)
+        elif c:
+            errors.append("row %d doesn't need a choice" % r["n"])
+        decided[r["key"]] = (pick, applied)
+    if errors:
+        raise SystemExit("\n".join(errors))
+    to_hold, place = [], []
+    for r in rows:
+        pick, applied = decided[r["key"]]
+        if not applied:
+            continue
+        for c in r["there"]:
+            if c != pick and c not in used and c not in [o["short_code"] for o in to_hold]:
+                to_hold.append({"short_code": c, "location": hold})
+        if pick:
+            op = {"short_code": pick, "location": r["location"]}
+            if r["tag"]:
+                op["bambu_tag_id"] = r["tag"]
+                if r["uuid"]:
+                    op["bambu_spool_id"] = r["uuid"]
+            if pick not in r["there"] or len(op) > 2:
+                place.append(op)
+    # a placement into a slot that 3DFP still shows another moving spool in must wait until that spool has moved
+    # (3DFP answers 409 location_conflict otherwise)
+    where = {c: r["location"] for r in rows for c in r["there"]}
+    ordered, pending = [], list(place)
+    while pending:
+        moved = {o["short_code"] for o in ordered}
+        ready = [o for o in pending if not any(where.get(x["short_code"]) == o["location"] and
+                                               x["short_code"] not in moved and x is not o for x in pending)]
+        nxt = ready[0] if ready else pending[0]   # a swap cycle: let the conflict retry sort it out
+        ordered.append(nxt)
+        pending.remove(nxt)
+    return to_hold + ordered, decided
+
+
+def print_plan(rows, spools, hold):
+    def d(c):
+        return describe(spools.get(c))
+    print("\nRESCAN PLAN: what 3DFP should say is in each AMS slot\n")
+    for group, title in (("ok", "Already right (no change)"), ("clear", "Will be updated"),
+                         ("choose", "Needs your choice (no change unless you choose)")):
+        rs = [r for r in rows if r["status"] == group]
+        if not rs:
+            continue
+        print("== %s: %d" % (title, len(rs)))
+        for r in rs:
+            now3 = ", ".join(d(c) for c in r["there"]) or "nothing"
+            print("%3d  %-18s printer: %s" % (r["n"], r["slot"], r["printer"]))
+            print("     %-18s 3DFP now: %s" % ("", now3))
+            if group == "clear":
+                moves = ["%s -> %s" % (c, hold) for c in r["there"] if c != r["pick"]]
+                if r["pick"]:
+                    moves.append("%s -> this slot (%s)" % (d(r["pick"]), r["how"]))
+                print("     %-18s plan: %s" % ("", "; ".join(moves)))
+            elif group == "choose":
+                print("     %-18s %s%s:" % ("", r["how"], ", all the same filament" if r["identical"] else ""))
+                for c in r["choices"][:6]:
+                    print("     %-18s   %s" % ("", d(c)))
+                if len(r["choices"]) > 6:
+                    print("     %-18s   ... %d more" % ("", len(r["choices"]) - 6))
+        print()
+
+
+def cmd_rescan(args):
+    printers, cfg = load_cfg()
+    setup_logging(DATA)
+    plan_path = os.path.join(DATA, "rescan_plan.json")
+    if not args.apply:
+        api = Api()
+        spools = SpoolStore(api, os.path.join(DATA, "spools_full.json"), cfg)
+        spools.load_full()
+        scratch = os.path.join(DATA, "rescan_scratch")
+        os.makedirs(scratch, exist_ok=True)
+        eng = Engine(cfg, spools, DryRunWriter(scratch, spools), Notifier(False), scratch, fresh=True)
+        now = time.time()
+        for name, msg in scan_printers(printers).items():
+            eng.on_message(name, msg, now)
+        eng.tags.update(load_json(os.path.join(DATA, "state.json"), {}).get("tags", {}))
+        rows = build_plan(eng)
+        save_json(plan_path, {"t": now, "rows": rows, "slots": eng.slots, "tags": eng.tags})
+        print_plan(rows, spools, cfg["holding_location"])
+        ops, _ = plan_ops(rows, {}, False, cfg["holding_location"])
+        print("Without any choices: %d spool updates in 1 request. Plan saved; apply within 30 minutes with\n"
+              "  python -I sync.py rescan --apply [--choose N=CODE|keep|none ...] [--any-identical]" % len(ops))
+        return
+    plan = load_json(plan_path, None)
+    if not plan or time.time() - plan["t"] > 1800:
+        raise SystemExit("No rescan plan from the last 30 minutes: run  python -I sync.py rescan  first.")
+    if lock_held():
+        raise SystemExit("The sync service is running. Stop its scheduled task first.")
+    choices = {}
+    for c in args.choose or []:
+        n, _, v = c.partition("=")
+        choices[int(n)] = v.strip()
+    api = Api()
+    spools = SpoolStore(api, os.path.join(DATA, "spools_full.json"), cfg)
+    spools.load_full()
+    for n, v in choices.items():
+        if v not in ("keep", "none") and not spools.get(v):
+            raise SystemExit("row %d: no spool %s in 3DFP" % (n, v))
+    rows = plan["rows"]
+    ops, decided = plan_ops(rows, choices, args.any_identical, cfg["holding_location"])
+    writer = LiveWriter(api, DATA, spools, cfg)
+    moved = []  # the dry run's files are kept aside; put back if 3DFP doesn't take the update
+    for f in ("state.json", "review.jsonl", "dryrun.jsonl", "reconcile.json", "inbox.jsonl"):
+        src = os.path.join(DATA, f)
+        if os.path.exists(src):
+            dst = os.path.join(DATA, f.replace(".", "_before_rescan.", 1))
+            os.replace(src, dst)
+            moved.append((src, dst))
+    eng = Engine(cfg, spools, writer, Notifier(cfg["notify"]), DATA, dry_run=False, fresh=True)
+    eng.slots, eng.tags = plan["slots"], dict(plan.get("tags") or {})
+    now = time.time()
+    results = []
+    if ops:
+        writer.send(ops, "initial rescan", now)
+        if writer.outbox:
+            writer.outbox = []
+            writer._save()
+            problems = [i["message"] for i in load_reviews(eng.review_path)]
+            for src, dst in moved:
+                if os.path.exists(src):
+                    os.remove(src)
+                os.replace(dst, src)
+            raise SystemExit("3DFP didn't take the update; nothing changed locally.\n" + "\n".join(problems))
+        results = [res for b in load_json_lines(writer.sent_path) if b.get("why") == "initial rescan"
+                   and b.get("t") == hhmmss(now) for res in b.get("results", [])]
+    last = {}
+    for res in results:            # a conflict that the retry fixed counts as accepted
+        last[res["short_code"]] = res
+    failed = {c for c, res in last.items() if res.get("error")}
+    results = list(last.values())
+    for r in rows:
+        s = eng.slots[r["key"]]
+        pick, applied = decided[r["key"]]
+        if applied and pick not in failed:
+            s.update(occupant=pick if s["state"] == "OCCUPIED" else None, confirmed=s["state"] == "OCCUPIED")
+            if r["tag"] and pick:
+                eng.tags[r["tag"]] = pick
+        else:
+            s.update(occupant=(r["there"][0] if r["there"] and s["state"] == "OCCUPIED" else None), confirmed=False)
+        s["departing"] = None
+    eng.dirty = True
+    eng.save()
+    os.remove(plan_path)
+    print("Sent %d updates to 3DFP: %d accepted, %d refused%s." % (
+        len(results), len(results) - len(failed), len(failed), " (see: python -I sync.py review)" if failed else ""))
+    print("Quota left: %s. Slot state saved; start the service to keep 3DFP in step." % api.remaining)
+
+
+def cmd_mode(args):
+    conf = probe.load_conf()
+    conf.setdefault("sync", {})["mode"] = args.mode
+    probe.save_conf(conf)
+    print("mode set to %s in %s (restart the service to apply)" % (args.mode, probe.CONF))
+
+
+def replay(files, spools_file, data_dir, cfg=None, tail_seconds=None, notify=False):
+    """Feed recorded captures (probe.py jsonl with timestamps) through a fresh engine. Returns (ops, reviews)."""
+    cfg = cfg or copy.deepcopy(DEFAULTS)
+    os.makedirs(data_dir, exist_ok=True)
+    for f in ("state.json", "review.jsonl", "dryrun.jsonl", "reconcile.json"):
+        try:
+            os.remove(os.path.join(data_dir, f))
+        except FileNotFoundError:
+            pass
+    spools = SpoolStore(cfg=cfg)
+    spools.load_file(spools_file)
+    sent = []
+    eng = Engine(cfg, spools, DryRunWriter(data_dir, spools, out=sent), Notifier(notify), data_dir)
+    eng.reviews_out = []
+    events = []
+    for path in files:
+        base = os.path.basename(path)
+        printer, day = base.split("_")[0], base.split("_")[1]
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                row = json.loads(line)
+                if "t" not in row:
+                    continue
+                t = time.mktime(time.strptime(day + " " + row["t"], "%Y%m%d %H:%M:%S"))
+                events.append((t, printer, row["msg"]))
+    events.sort(key=lambda e: e[0])
+    last = None
+    for t, printer, msg in events:
+        eng.on_message(printer, msg, t)
+        eng.tick(t)
+        last = t
+    if last is not None:
+        end = last + (tail_seconds if tail_seconds is not None else cfg["grace_seconds"] + cfg["confirm_seconds"] + 5)
+        eng.tick(end)
+    return eng, sent, eng.reviews_out
+
+
+def cmd_replay(args):
+    setup_logging(args.data)
+    eng, sent, reviews = replay(args.files, args.spools, args.data)
+    print("\n%d update batches, %d review items" % (len(sent), len(reviews)))
+
+
+def load_json_lines(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def load_reviews(path):
+    """review.jsonl holds items and {"close": id} lines; returns the items with "open" set accordingly."""
+    items, closed = {}, {}
+    for row in load_json_lines(path):
+        if "close" in row:
+            closed[row["close"]] = row.get("how")
+        elif "id" in row:
+            items[row["id"]] = row
+    for i, how in closed.items():
+        if i in items:
+            items[i] = dict(items[i], open=False, closed=how)
+    return [items[k] for k in sorted(items)]
+
+
+def cmd_status(args):
+    st = load_json(os.path.join(DATA, "state.json"), None)
+    _, cfg = load_cfg()
+    if not st:
+        print("No state yet: run  python sync.py run")
+        return
+    spools = {s["short_code"]: s for s in (load_json(os.path.join(DATA, "spools_full.json"), {}).get("data") or [])}
+    now = time.time()
+    print("Mode: %s   Service running: %s\n" % (cfg.get("mode"), "yes" if lock_held() else "no"))
+    print("%-20s %-9s %-4s %s" % ("slot", "state", "ok", "occupant"))
+    for key in sorted(st["slots"]):
+        s = st["slots"][key]
+        occ = describe(spools.get(s["occupant"])) if s.get("occupant") else "-"
+        extra = ""
+        if s.get("departing"):
+            d = s["departing"]
+            extra = "  [leaving: %s, %ds left]" % (d.get("code") or "unidentified", max(0, d["deadline"] - now))
+        print("%-20s %-9s %-4s %s%s" % (s["label"], s["state"], "yes" if s.get("confirmed") else "no", occ, extra))
+    items = load_reviews(os.path.join(DATA, "review.jsonl"))
+    outbox = load_json(os.path.join(DATA, "outbox.json"), [])
+    print("\nOpen review items: %d   Updates waiting to be sent: %d   Known RFID tags: %d"
+          % (sum(1 for i in items if i.get("open")), len(outbox), len(st.get("tags", {}))))
+
+
+def cmd_assign(args):
+    append_jsonl(os.path.join(DATA, "inbox.jsonl"), {"action": "assign", "slot": args.slot, "value": args.code})
+    print("Sent to the sync service%s." % ("" if lock_held() else
+                                           " (it isn't running now; it applies this when it next starts)"))
+
+
+def cmd_review(args):
+    if args.action in ("answer", "close"):
+        if args.id is None or (args.action == "answer" and not args.value):
+            raise SystemExit("usage: review answer ID CODE-or-LOCATION   |   review close ID")
+        append_jsonl(os.path.join(DATA, "inbox.jsonl"), {"id": args.id, "action": args.action,
+                                                         "value": " ".join(args.value or [])})
+        print("Sent to the sync service%s." % ("" if lock_held() else
+                                               " (it isn't running now; it applies this when it next starts)"))
+        return
+    items = [i for i in load_reviews(os.path.join(DATA, "review.jsonl")) if i.get("open")]
+    if not items:
+        print("No open review items.")
+    for i in items:
+        print("#%d %s %-14s %s" % (i["id"], i["t"], i["kind"], i["message"]))
+        if i.get("candidates"):
+            print("      candidates: %s" % ", ".join(i["candidates"]))
+    if items:
+        print("\nAnswer:  python -I sync.py review answer ID CODE                      (which spool is in the slot)\n"
+              "         python -I sync.py review answer ID Shelf: Closet Shelf 3     (where a held spool went)\n"
+              "         python -I sync.py review close ID")
+    rec = load_json(os.path.join(DATA, "reconcile.json"), [])
+    if rec:
+        print("\nFirst-run differences between the printers and 3DFP (reconcile.json): %d slots" % len(rec))
+        for r in rec:
+            print("  %-20s printer: %-40s 3DFP: %s" % (r["slot"], r["printer"], r["threedfp"]))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("run")
+    sub.add_parser("status")
+    rv = sub.add_parser("review")
+    rv.add_argument("action", nargs="?", choices=["list", "answer", "close"], default="list")
+    rv.add_argument("id", nargs="?", type=int)
+    rv.add_argument("value", nargs="*")
+    rs = sub.add_parser("rescan")
+    rs.add_argument("--apply", action="store_true")
+    rs.add_argument("--choose", action="append", help="N=CODE, N=keep or N=none for a 'needs your choice' row")
+    rs.add_argument("--any-identical", action="store_true",
+                    help="for rows where every possible spool is the same filament, take any free one")
+    asg = sub.add_parser("assign", help='say which spool is in a loaded slot, e.g. assign "H2C AMS A-4" shRREUSwK')
+    asg.add_argument("slot")
+    asg.add_argument("code")
+    md = sub.add_parser("mode")
+    md.add_argument("mode", choices=["live", "dry_run"])
+    r = sub.add_parser("replay")
+    r.add_argument("files", nargs="+")
+    r.add_argument("--spools", default=os.path.join(DATA, "spools_full.json"))
+    r.add_argument("--data", default=os.path.join(DATA, "replay"))
+    a = ap.parse_args()
+    {"run": cmd_run, "status": cmd_status, "review": cmd_review, "replay": cmd_replay, "rescan": cmd_rescan,
+     "mode": cmd_mode, "assign": cmd_assign}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

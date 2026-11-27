@@ -1,0 +1,120 @@
+# 3DFP AMS Sync
+
+Keeps your [3dfilamentprofiles.com](https://3dfilamentprofiles.com) (3DFP) spool locations in step with what is loaded in your
+Bambu Lab printers' AMS units. When you swap a spool, the new one is moved to that slot's 3DFP location and the old one goes to a
+holding shelf for you to put away. It works for RFID spools (exact) and for spools you set by hand on the printer (best colour match, or
+it asks). The rules are in [DESIGN.md](DESIGN.md).
+
+It's the companion to the [3D Filament Profiles plugin for OrcaSlicer](https://github.com/macdat-git/orcaslicer-3dfp-plugin):
+with locations kept current, the plugin links each filament slot to the right spool and deducts what a print uses.
+
+> Unofficial community tool, not affiliated with 3D Filament Profiles or Bambu Lab.
+
+**Requirements**
+- Windows (it uses Windows notifications and Task Scheduler). Python 3.10 or newer (tested with 3.12), standard library only.
+- A 3DFP API key (the API subscription, or a Patreon tier that includes it).
+- Bambu Lab printers on the same network, each with its **access code** (printer screen: Settings → Network / LAN).
+  Developed with an H2C (AMS 2 Pro + AMS HT) and a P2S. It uses the printers' local MQTT, which works in cloud mode as well.
+
+## Setup
+
+1. **Get the code:** download the ZIP from GitHub (**Code → Download ZIP**) and unpack it, or
+   ```powershell
+   git clone https://github.com/macdat-git/3dfp-ams-sync.git
+   ```
+2. **API key:** if you use the OrcaSlicer 3DFP plugin, the service reads the key from the plugin's settings, so there's nothing
+   else to do. Otherwise set it for your user account:
+   ```powershell
+   [Environment]::SetEnvironmentVariable("THREEDFP_API_KEY", "3dfp_...", "User")
+   ```
+3. **Printers:** find them on the network and write `%APPDATA%\3dfp-ams-sync\printers.json`:
+   ```powershell
+   python -I probe.py discover --write
+   ```
+   Open `printers.json` and fill in each printer's `access_code`. Set `name` to the printer's name **as your 3DFP locations use it**.
+   For example, `"name": "H2C"` goes with locations `Printer: H2C, AMS: A-1`. Then check that every slot can be read:
+   ```powershell
+   python -I probe.py probe
+   ```
+4. **3DFP locations:** the service only moves spools between locations that exist in 3DFP (**My Locations** on the website). The API
+   can't create them. You need:
+   - one location per AMS slot: `Printer: H2C, AMS: A-1` … `D-4`, and `Printer: H2C, AMS: HT-A-1` for an AMS HT;
+   - external holders, which are named in `printers.json` under `"sync": {"external_locations": {...}}`. The defaults are
+     `Printer: P2S, External Spool` and `Printer: H2C, External Spool 1` / `2`;
+   - the holding location `Shelf: To Review` (a shelf called *To Review*, with no capacity limit). To use another name, set `"holding_location"`.
+
+   A missing location shows up as a review item that names it.
+5. **Dry run first:** a new setup starts in `dry_run` mode, which logs what it would send and changes nothing.
+   ```powershell
+   python -I sync.py rescan          # compares every slot with 3DFP and prints a plan (sends nothing)
+   python -I sync.py run             # watch the printers; Ctrl+C to stop. Swap a spool and see what it would do
+   ```
+   When you're happy with it, apply the rescan plan, then switch to live:
+   ```powershell
+   python -I sync.py rescan --apply
+   python -I sync.py mode live
+   ```
+6. **Run it at logon:** create a task that starts the service a minute after you log on. Use `pythonw.exe` so it has no window:
+   ```powershell
+   $py = (Get-Command pythonw.exe).Source
+   $act = New-ScheduledTaskAction -Execute $py -Argument "-I `"$PWD\sync.py`" run" -WorkingDirectory $PWD
+   $trg = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; $trg.Delay = "PT1M"
+   Register-ScheduledTask -TaskName "3DFP AMS Sync" -Action $act -Trigger $trg -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0)
+   ```
+   A lock file stops a second copy from running. After changing settings, restart the task.
+
+## Everyday use
+
+```powershell
+python -I sync.py status                         # every slot, what's in it, pending departures, waiting updates
+python -I sync.py review                         # open review items
+python -I sync.py review answer ID CODE          # "the spool in that slot is CODE" (its RFID tag is remembered)
+python -I sync.py review answer ID Shelf: Closet Shelf 3   # where a spool from Shelf: To Review went
+python -I sync.py review close ID
+python -I sync.py assign "H2C AMS A-4" CODE      # say which spool is in a loaded slot (RFID tag learned too)
+python -I sync.py rescan [--apply] [--choose N=CODE|keep|none ...] [--any-identical]   # --apply: stop the service first
+python -I sync.py mode live|dry_run              # then restart the task
+```
+
+Review items also show as Windows notifications. A pulled spool waits 5 minutes before it goes to the holding location, so moving
+a spool to another slot or reseating it changes nothing.
+
+**New spools:** when the AMS reads a Bambu RFID spool that matches none of your 3DFP spools, the service adds it to 3DFP. It finds
+the filament in the catalog by the tray's filament code and colour, creates the spool with its tag and the AMS fill level, and places it
+in the slot. A notification names the new spool. If the catalog match isn't certain, or you already have that filament with grams
+left, you get the usual "Which spool is this?" review item instead, with the reason. To turn this off, untick **Add new RFID spools
+to 3DFP** in the OrcaSlicer plugin's Settings (from plugin 1.1.2; it's shown while this service runs) or set
+`"sync": {"auto_create": false}` in `printers.json`. The service leaves `ams_sync.json` in the plugin's data folder so the plugin
+knows to show that setting.
+
+**API quota:** the spool list is refreshed only when a slot changes (changes only, at most every 15 minutes). A swap is one update
+request, and a new spool takes 3 or 4. Below 150 requests left, the refreshes stop; below 50, updates wait in the outbox.
+
+## Data
+
+Everything lives in `%APPDATA%\3dfp-ams-sync\`, so no access codes or state end up in the code folder:
+
+| File | What |
+|---|---|
+| `printers.json` | printer IPs, serials, access codes; `"sync": {...}` holds mode, holding location, external names and other overrides (see `DEFAULTS` in `sync.py`) |
+| `state.json` | slot state, learned RFID tags |
+| `sent.jsonl` | every update and new spool sent to 3DFP, with 3DFP's answer |
+| `dryrun.jsonl` | what dry run mode would have sent |
+| `outbox.json` | updates waiting to be retried (network, quota, missing location) |
+| `review.jsonl` | review items and their closing lines |
+| `inbox.jsonl` | your `review answer/close` commands for the running service |
+| `sync.log` | everything, rotated at 2 MB |
+
+Other tools: `probe.py` (read-only printer probe and LAN discovery), `match.py` (one-off match of what's loaded against 3DFP).
+
+## Tests
+
+```powershell
+python -I tests\test_sync.py ; python -I tests\test_live.py     # no printer, API key or network needed
+```
+
+The fixtures are recordings from an H2C and a P2S, with serial numbers, addresses, job names and spool codes replaced by made-up values.
+
+## License
+
+MIT
