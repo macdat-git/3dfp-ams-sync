@@ -87,6 +87,15 @@ to 3DFP** in the OrcaSlicer plugin's Settings (from plugin 1.1.2; it's shown whi
 `"sync": {"auto_create": false}` in `printers.json`. The service leaves `ams_sync.json` in the plugin's data folder so the plugin
 knows to show that setting.
 
+**Printers that change address:** when a printer doesn't answer at its saved IP address, the service listens for the
+announcements Bambu printers send on the local network, finds the printer by its serial number, and saves the new address in
+`printers.json`. If a printer stays unreachable for 24 hours you get a review item with a notification
+(`"sync": {"offline_alert_hours": 24}`, 0 turns it off); it closes by itself when the printer is back.
+
+**Renamed locations:** the service remembers 3DFP's code for every location it has seen a spool in, and moves spools by that code,
+so renaming a printer or shelf on 3DFP doesn't break it. The API can't list locations, so a slot that never held a spool is
+still addressed by its name.
+
 **API quota:** the spool list is refreshed only when a slot changes (changes only, at most every 15 minutes). A swap is one update
 request, and a new spool takes 3 or 4. Below 150 requests left, the refreshes stop; below 50, updates wait in the outbox.
 
@@ -97,6 +106,8 @@ Everything lives in `%APPDATA%\3dfp-ams-sync\`, so no access codes or state end 
 | File | What |
 |---|---|
 | `printers.json` | printer IPs, serials, access codes; `"sync": {...}` holds mode, holding location, external names and other overrides (see `DEFAULTS` in `sync.py`) |
+| `location_codes.json` | 3DFP's code for each location name seen so far |
+| `last_seen.json` | when each printer last sent a status |
 | `state.json` | slot state, learned RFID tags |
 | `sent.jsonl` | every update and new spool sent to 3DFP, with 3DFP's answer |
 | `dryrun.jsonl` | what dry run mode would have sent |

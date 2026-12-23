@@ -36,13 +36,16 @@ def load_conf():
 
 def save_conf(conf):
     os.makedirs(CONF_DIR, exist_ok=True)
-    with open(CONF, "w", encoding="utf-8") as f:
+    tmp = CONF + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(conf, f, indent=2)
+    os.replace(tmp, CONF)
 
 
 # ---------------------------------------------------------------------------- discovery
-def discover(seconds):
-    """Bambu printers broadcast SSDP NOTIFY packets on UDP 2021 every few seconds."""
+def discover(seconds, want=None):
+    """Bambu printers broadcast SSDP NOTIFY packets on UDP 2021 every few seconds.
+    want: serials to look for; stops as soon as all of them were heard."""
     found = {}
     socks = []
     for port in (2021, 1990):
@@ -66,7 +69,7 @@ def discover(seconds):
         except OSError:
             pass
     end = time.time() + seconds
-    while time.time() < end:
+    while time.time() < end and not (want and set(want) <= set(found)):
         for s in socks:
             try:
                 data, (ip, _) = s.recvfrom(4096)

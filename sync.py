@@ -46,6 +46,7 @@ DEFAULTS = {
     "quota_low": 150,            # below this, stop refreshing the spool list
     "quota_stop": 50,            # below this, updates wait in the outbox
     "notify": True,
+    "offline_alert_hours": 24,   # tell you when a printer hasn't been reachable for this long (0: never)
     "auto_create": True,         # a Bambu RFID spool that 3DFP doesn't have is added to 3DFP (catalog lookup + new spool)
     "external_locations": {  # 3DFP's own names; H2C 254/255 vs Spool 1/2 not verified yet
         "P2S": {"255": "Printer: P2S, External Spool"},
@@ -184,12 +185,48 @@ class Transient(Exception):
     """A 3DFP update that should be retried later (network, quota, server error)."""
 
 
+def _loc(name):
+    return (name or "").strip().lower()
+
+
 class SpoolStore:
-    """Local copy of /my/spools. In dry run, the updates the engine decides on are applied here only."""
+    """Local copy of /my/spools. In dry run, the updates the engine decides on are applied here only.
+    It also remembers 3DFP's code for each location name it has seen (location_codes.json). A code stays the same when
+    the location is renamed, and the API can't list locations, so the codes come from the spools stored in them."""
 
     def __init__(self, api=None, cache_path=None, cfg=None):
         self.api, self.cache_path, self.cfg = api, cache_path, cfg or DEFAULTS
         self.by_code, self.as_of, self.last_refresh = {}, None, 0
+        self.codes_path = os.path.join(os.path.dirname(cache_path), "location_codes.json") if cache_path else None
+        self.loc_codes = load_json(self.codes_path, {}) if self.codes_path else {}   # location name, lower case -> code
+
+    def learn_locations(self, rows):
+        changed = False
+        for r in rows:
+            name, code = _loc(r.get("location")), r.get("location_code")
+            if name and code and self.loc_codes.get(name) != code:
+                self.loc_codes[name] = code
+                changed = True
+        if changed:
+            self._save_codes()
+
+    def forget_location(self, name):
+        if self.loc_codes.pop(_loc(name), None):
+            self._save_codes()
+
+    def _save_codes(self):
+        if self.codes_path:
+            try:
+                save_json(self.codes_path, self.loc_codes)
+            except OSError as e:
+                log.warning("couldn't save the location codes: %s", e)
+
+    def is_at(self, sp, location):
+        """Whether 3DFP has the spool in that location: by the location's code when known, else by its name."""
+        code = self.loc_codes.get(_loc(location))
+        if code and (sp or {}).get("location_code"):
+            return sp["location_code"] == code
+        return _loc((sp or {}).get("location")) == _loc(location)
 
     def load_file(self, path):
         data = load_json(path, {})
@@ -206,6 +243,7 @@ class SpoolStore:
 
     def _set(self, rows):
         self.by_code = {r["short_code"]: r for r in rows}
+        self.learn_locations(rows)
 
     def refresh_if_stale(self, now, force=False):
         if not self.api or not self.as_of or (not force and now - self.last_refresh < self.cfg["refresh_seconds"]):
@@ -222,6 +260,7 @@ class SpoolStore:
             return
         for r in data.get("data") or []:
             self.by_code[r["short_code"]] = r
+        self.learn_locations(data.get("data") or [])
         for code in data.get("deleted") or []:
             self.by_code.pop(code, None)
         self.as_of, self.last_refresh = data.get("as_of") or self.as_of, now
@@ -232,9 +271,7 @@ class SpoolStore:
         return self.by_code.get(code)
 
     def at(self, location):
-        loc = (location or "").strip().lower()
-        return [s for s in self.by_code.values() if (s.get("location") or "").strip().lower() == loc
-                and (s.get("remaining_grams") or 0) > 0]
+        return [s for s in self.by_code.values() if self.is_at(s, location) and (s.get("remaining_grams") or 0) > 0]
 
     def all(self):
         return self.by_code.values()
@@ -243,6 +280,8 @@ class SpoolStore:
         sp = self.by_code.get(op["short_code"])
         if sp and "location" in op:
             sp["location"] = (result or {}).get("location") or op["location"]
+            sp["location_code"] = (result or {}).get("location_code") or self.loc_codes.get(_loc(op["location"]))
+            self.learn_locations([sp])
 
 
 class LiveWriter:
@@ -257,7 +296,7 @@ class LiveWriter:
         self.review = lambda *a, **k: None   # the engine replaces this
         self.next_try, self.fails, self.warned = 0, 0, set()
         hold = cfg["holding_location"].strip().lower()
-        self.holding_ok = any((s.get("location") or "").strip().lower() == hold for s in spools.all())
+        self.holding_ok = any(spools.is_at(s, hold) for s in spools.all())
 
     def _save(self):
         save_json(self.outbox_path, self.outbox)
@@ -292,6 +331,25 @@ class LiveWriter:
             force = False
 
     def _patch(self, ops):
+        """Send the updates, naming each location by its 3DFP code when known (a renamed location keeps its code).
+        A code 3DFP no longer knows (the location was deleted and made again) is dropped, and the name is sent."""
+        wire, coded = [], set()
+        for i, op in enumerate(ops):
+            code = self.spools.loc_codes.get(_loc(op.get("location"))) if op.get("location") else None
+            if code:
+                op = dict({k: v for k, v in op.items() if k != "location"}, location_code=code)
+                coded.add(i)
+            wire.append(op)
+        res = self._request(wire)
+        stale = [i for i, r in enumerate(res) if i in coded and (r.get("error") or {}).get("code") == "invalid_location"]
+        if stale:
+            for i in stale:
+                self.spools.forget_location(ops[i]["location"])
+            for i, r in zip(stale, self._request([ops[i] for i in stale])):
+                res[i] = r
+        return res
+
+    def _request(self, ops):
         if self.api.remaining is not None and self.api.remaining < self.cfg.get("quota_stop", 50):
             raise Transient("monthly quota nearly used (%s left)" % self.api.remaining)
         try:
@@ -334,8 +392,11 @@ class LiveWriter:
                 log.info("3DFP updated: %s -> %s", op["short_code"], r.get("location", op.get("location")))
                 continue
             code, msg = err.get("code"), err.get("message")
-            if code == "location_conflict" and not item.get("retried"):
-                retry.append(op)
+            occupant = (err.get("details") or {}).get("occupant_short_code")
+            # only a printer slot is cleared for the new spool: a shelf that is full stays as it is
+            if code == "location_conflict" and not item.get("retried") and (
+                    occupant or _loc(op.get("location")).startswith("printer:")):
+                retry.append((op, occupant))
             elif code == "invalid_location":
                 self._once("loc:" + str(op.get("location")), "3DFP has no location named '%s' (needed for %s). "
                            "Create it in My Locations." % (op.get("location"), op["short_code"]), now)
@@ -344,17 +405,25 @@ class LiveWriter:
                             % (op["short_code"], json.dumps(op), code, msg), now, spool=op["short_code"])
         if retry:
             item["retried"] = True
-            self.spools.refresh_if_stale(now, force=True)
-            extra, codes = [], {op["short_code"] for op in retry}
-            for op in retry:
-                for q in self.spools.at(op["location"]):
-                    if q["short_code"] not in codes:
-                        extra.append({"short_code": q["short_code"], "location": self.cfg["holding_location"]})
-                        codes.add(q["short_code"])
-                        self.review("replaced", None, "3DFP showed %s in %s, which the printer now uses for %s; "
-                                    "moved to %s." % (describe(q), op["location"], op["short_code"],
-                                                      self.cfg["holding_location"]), now, spool=q["short_code"])
-            self._results(extra + retry, self._patch(extra + retry), item, now)
+            if any(not occupant for _op, occupant in retry):   # 3DFP didn't say which spool is there: look it up
+                self.spools.refresh_if_stale(now, force=True)
+            extra, held, placing = [], set(), {op["short_code"] for op, _occupant in retry}
+            for op, occupant in retry:
+                there = [occupant] if occupant else [q["short_code"] for q in self.spools.at(op["location"])
+                                                     if q["short_code"] not in placing]
+                for c in there:
+                    if c in held or c == op["short_code"]:
+                        continue
+                    extra.append({"short_code": c, "location": self.cfg["holding_location"]})
+                    held.add(c)
+                    if c in placing:   # two spools swapping slots: it only waits there until its own slot is free
+                        continue
+                    q = self.spools.get(c)
+                    self.review("replaced", None, "3DFP showed %s in %s, which the printer now uses for %s; "
+                                "moved to %s." % (describe(q) if q else c, op["location"], op["short_code"],
+                                                  self.cfg["holding_location"]), now, spool=c)
+            ops = extra + [op for op, _occupant in retry]
+            self._results(ops, self._patch(ops), item, now)
 
 
 class DryRunWriter:
@@ -497,7 +566,7 @@ class SpoolCreator:
             "short_code": code, "brand": sp.get("brand_name"), "material": sp.get("material"),
             "material_type": sp.get("material_type"), "color": sp.get("color"), "rgb": sp.get("rgb"),
             "remaining_grams": sp.get("remaining_grams"), "location": sp.get("location"),
-            "filament_id": sp.get("filament_id"), "bambu_filament_id": sp.get("bambu_filament_id")}
+            "location_code": sp.get("location_code"), "filament_id": sp.get("filament_id"), "bambu_filament_id": sp.get("bambu_filament_id")}
         return code, "new spool added to 3DFP (%s, %s g)" % (name, self.spools.by_code[code]["remaining_grams"])
 
 
@@ -637,7 +706,7 @@ class Engine:
         for i in load_reviews(self.review_path):
             if i.get("open") and i["kind"] in ("replaced", "unloaded") and i.get("spool"):
                 sp = self.spools.get(i["spool"])
-                if sp and (sp.get("location") or "").strip().lower() != hold:
+                if sp and not self.spools.is_at(sp, hold):
                     self.close_review(i["id"], "%s is now at %s" % (i["spool"], sp.get("location")), now)
 
     def review(self, kind, slot, message, now, spool=None, candidates=None, suggest=None):
@@ -1089,7 +1158,7 @@ class Engine:
             if iv.get("uuid"):
                 op["bambu_spool_id"] = iv["uuid"]
             self.tags[iv["tag"]] = code
-        if ((sp or {}).get("location") or "").strip().lower() != s["location"].lower() or len(op) > 2:
+        if not self.spools.is_at(sp, s["location"]) or len(op) > 2:
             ops.append(op)
         s.update(state="OCCUPIED", occupant=code, confirmed=confirmed, values=iv, t_insert=None, t_done=None,
                  t_await=None, pending_setting=None)
@@ -1132,11 +1201,96 @@ def load_cfg():
     return conf.get("printers") or [], cfg
 
 
+FIND_LOCK = threading.Lock()   # one listener for printer announcements at a time, and one printers.json writer
+
+
+def find_printer(p, seconds=20):
+    """The IP address the printer with this serial announces on the network now, or None if it isn't heard."""
+    with FIND_LOCK:
+        return (probe.discover(seconds, want=[p["serial"]]).get(p["serial"]) or {}).get("ip")
+
+
+def save_printer_ip(p, ip):
+    """Keep a printer's new address in printers.json (called once it has accepted a connection there)."""
+    with FIND_LOCK:
+        conf = probe.load_conf()
+        for row in conf.get("printers") or []:
+            if row.get("serial") == p["serial"]:
+                row["ip"] = ip
+        probe.save_conf(conf)
+
+
+def connect(p):
+    """Connect to a printer. When its saved address doesn't answer, look for it by serial number: routers hand out
+    new addresses. A new address is saved after the printer accepted the connection."""
+    try:
+        return probe.Mqtt(p["ip"], "bblp", p["access_code"])
+    except OSError as e:
+        ip = find_printer(p)
+        if not ip or ip == p["ip"]:
+            raise
+        name = p.get("name") or p["serial"]
+        log.info("%s: no answer at %s (%s), but it announces itself at %s", name, p["ip"], e, ip)
+        m = probe.Mqtt(ip, "bblp", p["access_code"])
+        p["ip"] = ip
+        try:
+            save_printer_ip(p, ip)
+            log.info("%s: new address %s saved in printers.json", name, ip)
+        except OSError as e2:
+            log.warning("%s: couldn't save the new address: %s", name, e2)
+        return m
+
+
+class Reach:
+    """Raises one review item (with a notification) when a printer stays unreachable, and closes it when it's back.
+    last_seen.json keeps the times, so restarting the PC doesn't start the count again."""
+    GAP = 120      # no tick for this long: the PC was asleep, so give the printers time to reconnect
+    SETTLE = 900   # connection problems must have lasted this long in this run
+
+    def __init__(self, eng, cfg, data_dir, names, now):
+        self.eng, self.limit = eng, float(cfg.get("offline_alert_hours") or 0) * 3600
+        self.path = os.path.join(data_dir, "last_seen.json")
+        self.last = load_json(self.path, {})
+        self.names, self.failing, self.error = list(names), {}, {}
+        self.saved = self.ticked = now
+        for n in self.names:
+            self.last.setdefault(n, now)
+        save_json(self.path, self.last)
+        self.open = {i["suggest"]: i["id"] for i in load_reviews(eng.review_path)
+                     if i.get("open") and i["kind"] == "printer_offline"}   # printer name -> review id
+
+    def seen(self, name, now):
+        self.last[name] = now
+        self.failing.pop(name, None)
+        if name in self.open:
+            self.eng.close_review(self.open.pop(name), "%s is connected again" % name, now)
+        if now - self.saved >= 600:
+            self.saved = now
+            save_json(self.path, self.last)
+
+    def problem(self, name, error, now):
+        self.failing.setdefault(name, now)
+        self.error[name] = error
+
+    def tick(self, now):
+        if now - self.ticked > self.GAP:
+            self.failing = {n: now for n in self.failing}
+        self.ticked = now
+        for n in self.names:
+            away = now - self.last[n]
+            if self.limit and n in self.failing and n not in self.open and away >= self.limit \
+                    and now - self.failing[n] >= self.SETTLE:
+                self.eng.review("printer_offline", None, "%s hasn't been reachable for %d hours (%s), so its AMS changes "
+                                "aren't reaching 3DFP. Check that it's on and on this network, and that its access code "
+                                "hasn't changed." % (n, away // 3600, self.error.get(n)), now, suggest=n)
+                self.open[n] = self.eng.review_seq
+
+
 def printer_thread(p, q, stop):
     name, backoff = p.get("name") or p.get("serial"), 5
     while not stop.is_set():
         try:
-            m = probe.Mqtt(p["ip"], "bblp", p["access_code"])
+            m = connect(p)
             m.subscribe("device/%s/report" % p["serial"])
             m.publish("device/%s/request" % p["serial"], {"pushing": {"sequence_id": "1", "command": "pushall"}})
             log.info("%s: connected", name)
@@ -1149,6 +1303,7 @@ def printer_thread(p, q, stop):
             m.close()
         except Exception as e:
             log.warning("%s: connection problem (%s); retrying in %ds", name, e, backoff)
+            q.put((name, {"_problem": str(e)}))
             stop.wait(backoff)
             backoff = min(backoff * 2, 120)
 
@@ -1206,6 +1361,7 @@ def cmd_run(args):
     write_plugin_marker(cfg, time.time())
     log.info("%s %s", "LIVE: updates are sent to 3DFP." if live else "DRY RUN: nothing will be sent to 3DFP.",
              "First run: slots will be compared with 3DFP." if eng.first_run else "Continuing from saved state.")
+    reach = Reach(eng, cfg, DATA, [p.get("name") or p.get("serial") for p in printers], time.time())
     q, stop = queue.Queue(), threading.Event()
     for p in printers:
         threading.Thread(target=printer_thread, args=(p, q, stop), daemon=True).start()
@@ -1213,10 +1369,15 @@ def cmd_run(args):
         while True:
             try:
                 name, msg = q.get(timeout=1)
-                eng.on_message(name, msg, time.time())
+                if "_problem" in msg:
+                    reach.problem(name, msg["_problem"], time.time())
+                else:
+                    reach.seen(name, time.time())
+                    eng.on_message(name, msg, time.time())
             except queue.Empty:
                 pass
             eng.tick(time.time())
+            reach.tick(time.time())
     except KeyboardInterrupt:
         log.info("stopping")
     finally:
@@ -1231,7 +1392,7 @@ def scan_printers(printers, timeout=30):
     out = {}
     for p in printers:
         name = p.get("name") or p.get("serial")
-        m = probe.Mqtt(p["ip"], "bblp", p["access_code"])
+        m = connect(p)
         try:
             m.subscribe("device/%s/report" % p["serial"])
             m.publish("device/%s/request" % p["serial"], {"pushing": {"sequence_id": "1", "command": "pushall"}})

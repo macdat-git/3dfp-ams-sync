@@ -144,8 +144,11 @@ order matters:
 2. the incoming spool → slot location (plus its tag ID / spool ID if newly learned)
 
 Errors:
-- **`409 location_conflict`** on the slot: 3DFP shows some other spool there. Refresh that slot's
-  occupant (`updated_since` poll), add "that spool → To Review" first, and retry once.
+- **`409 location_conflict`** on a printer slot: 3DFP shows some other spool there and names it in
+  `error.details.occupant_short_code`. Add "that spool → To Review" first, and retry once. Without that field, look the
+  spool up first (`updated_since` poll). Two spools swapping slots: one waits in `To Review` until its slot is free. A
+  conflict on a shelf (full, or two with the same name) becomes a review item; the spools on it aren't moved.
+- Locations are sent as `location_code` when the code is known. If 3DFP doesn't know the code any more, the name is sent.
 - **`422 invalid_location`:** configuration error. Stop, log it, and raise a review item.
 - **Network down or `429`:** keep the update in `outbox.jsonl` and retry with backoff. Updates are never dropped.
 

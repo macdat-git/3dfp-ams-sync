@@ -28,6 +28,9 @@ class FakeApi:
         self.conflict_once = set()     # locations that answer location_conflict on first placement
         self.fail_next = 0             # network failures before success
         self.changes = []              # rows returned by GET updated_since
+        self.codes = {}                # location_code -> location name, as 3DFP has them now
+        self.occupied = {}             # location -> spool in it: answers 409 with occupant_short_code
+        self.full = set()              # locations that are full: 409 without details
         with open(spools_file, encoding="utf-8") as f:
             self.data = {s["short_code"]: dict(s) for s in json.load(f)["data"]}
 
@@ -43,6 +46,24 @@ class FakeApi:
         out = []
         for op in body:
             loc = op.get("location")
+            if "location_code" in op:
+                loc = self.codes.get(op["location_code"])
+            err = None
+            if "location_code" in op and loc is None:
+                err = {"code": "invalid_location", "message": "x"}
+            elif self.occupied.get(loc, op["short_code"]) != op["short_code"]:
+                err = {"code": "location_conflict", "message": "x",
+                       "details": {"occupant_short_code": self.occupied[loc]}}
+            elif loc in self.full:
+                err = {"code": "location_conflict", "message": "x"}
+            if err:
+                out.append({"short_code": op["short_code"], "error": err})
+                continue
+            if self.occupied:
+                self.occupied = {k: v for k, v in self.occupied.items() if v != op["short_code"]}
+                self.occupied[loc] = op["short_code"] if loc != HOLD else None
+                if loc == HOLD:
+                    del self.occupied[loc]
             if loc == HOLD and not self.holding_exists:
                 out.append({"short_code": op["short_code"], "error": {"code": "invalid_location", "message": "x"}})
             elif loc in self.conflict_once:
@@ -120,6 +141,125 @@ class Writer(LiveBase):
         self.assertEqual(self.api.patches()[-1], [{"short_code": "S6JvRjxU8", "location": HOLD},
                                                   {"short_code": "BHJAuJHhA", "location": loc}])
         self.assertEqual(self.spools.get("BHJAuJHhA")["location"], loc)
+
+
+    def test_occupant_from_the_error_is_moved_without_a_refresh(self):
+        self.writer.holding_ok = True
+        loc = "Printer: H2C, AMS: C-2"
+        self.api.occupied = {loc: "S6JvRjxU8"}
+        self.writer.send([{"short_code": "BHJAuJHhA", "location": loc}], "t", 1000.0)
+        self.assertEqual(self.api.patches()[-1], [{"short_code": "S6JvRjxU8", "location": HOLD},
+                                                  {"short_code": "BHJAuJHhA", "location": loc}])
+        self.assertEqual([c for c in self.api.calls if c[0] == "GET"], [], "3DFP named the spool: no extra request")
+        self.assertEqual([r["kind"] for r in self.eng.reviews_out], ["replaced"])
+
+    def test_two_spools_swapping_slots(self):
+        self.writer.holding_ok = True
+        a, b = "Printer: H2C, AMS: C-1", "Printer: H2C, AMS: C-2"
+        self.api.occupied = {a: "S6JvRjxU8", b: "BHJAuJHhA"}
+        self.writer.send([{"short_code": "S6JvRjxU8", "location": b}, {"short_code": "BHJAuJHhA", "location": a}],
+                         "t", 1000.0)
+        self.assertEqual((self.api.data["S6JvRjxU8"]["location"], self.api.data["BHJAuJHhA"]["location"]), (b, a))
+        self.assertEqual(self.eng.reviews_out, [], "nothing to ask: both spools ended in their slots")
+
+    def test_full_shelf_is_not_emptied(self):
+        self.writer.holding_ok = True
+        shelf = "Shelf: Closet Shelf 3"
+        self.spools.get("S6JvRjxU8")["location"] = shelf
+        self.api.full.add(shelf)
+        self.writer.send([{"short_code": "BHJAuJHhA", "location": shelf}], "t", 1000.0)
+        self.assertEqual(len(self.api.patches()), 1, "the spools on it stay where they are")
+        self.assertEqual([r["kind"] for r in self.eng.reviews_out], ["sync_problem"])
+
+    def test_location_code_survives_a_rename(self):
+        self.writer.holding_ok = True
+        old, new = "Printer: H2C, AMS: C-2", "Printer: H2C left, AMS: C-2"
+        self.spools.learn_locations([{"location": old, "location_code": "Tt1"}])
+        self.api.codes = {"Tt1": new}
+        self.writer.send([{"short_code": "BHJAuJHhA", "location": old}], "t", 1000.0)
+        self.assertEqual(self.api.patches()[-1], [{"short_code": "BHJAuJHhA", "location_code": "Tt1"}])
+        self.assertIn("BHJAuJHhA", [s["short_code"] for s in self.spools.at(old)], "still found under the slot's own name")
+
+    def test_unknown_code_falls_back_to_the_name(self):
+        self.writer.holding_ok = True
+        loc = "Printer: H2C, AMS: C-2"
+        self.spools.learn_locations([{"location": loc, "location_code": "GONE"}])
+        self.writer.send([{"short_code": "BHJAuJHhA", "location": loc}], "t", 1000.0)
+        self.assertEqual(self.api.patches()[-1], [{"short_code": "BHJAuJHhA", "location": loc}])
+        self.assertEqual(self.api.data["BHJAuJHhA"]["location"], loc)
+        self.assertNotIn(loc.lower(), self.spools.loc_codes)
+
+    def test_codes_are_kept_on_disk(self):
+        path = os.path.join(self.dir, "spools_full.json")
+        sync.SpoolStore(None, path, self.cfg).learn_locations([{"location": "Shelf: A", "location_code": "q1"}])
+        self.assertEqual(sync.SpoolStore(None, path, self.cfg).loc_codes, {"shelf: a": "q1"})
+
+
+class Connection(LiveBase):
+    def setUp(self):
+        super().setUp()
+        self.saved = {"printers": [{"name": "H2C", "serial": "S1", "ip": "10.0.0.1", "access_code": "x"},
+                                   {"name": "P2S", "serial": "S2", "ip": "10.0.0.2", "access_code": "y"}]}
+        self.real = (sync.probe.Mqtt, sync.probe.discover, sync.probe.load_conf, sync.probe.save_conf)
+        self.tried, self.heard, self.up = [], {}, set()
+
+        def mqtt(ip, user, password):
+            self.tried.append(ip)
+            if ip not in self.up:
+                raise TimeoutError("timed out")
+            return "connected to " + ip
+        sync.probe.Mqtt = mqtt
+        sync.probe.discover = lambda seconds, want=None: self.heard
+        sync.probe.load_conf = lambda: copy.deepcopy(self.saved)
+        sync.probe.save_conf = lambda conf: setattr(self, "saved", conf)
+
+    def tearDown(self):
+        sync.probe.Mqtt, sync.probe.discover, sync.probe.load_conf, sync.probe.save_conf = self.real
+        super().tearDown()
+
+    def test_new_address_is_found_by_serial_and_saved(self):
+        self.heard, self.up = {"S1": {"ip": "10.0.0.9"}}, {"10.0.0.9"}
+        p = dict(self.saved["printers"][0])
+        self.assertEqual(sync.connect(p), "connected to 10.0.0.9")
+        self.assertEqual([r["ip"] for r in self.saved["printers"]], ["10.0.0.9", "10.0.0.2"])
+        self.assertEqual(p["ip"], "10.0.0.9")
+
+    def test_address_not_saved_when_the_printer_refuses(self):
+        self.heard = {"S1": {"ip": "10.0.0.9"}}
+        with self.assertRaises(OSError):
+            sync.connect(dict(self.saved["printers"][0]))
+        self.assertEqual(self.tried, ["10.0.0.1", "10.0.0.9"])
+        self.assertEqual(self.saved["printers"][0]["ip"], "10.0.0.1")
+
+    def reach(self, now):
+        return sync.Reach(self.eng, self.cfg, self.dir, ["H2C"], now)
+
+    def fail_for(self, r, start, seconds):
+        for t in range(int(start), int(start + seconds) + 1, 60):
+            r.problem("H2C", "timed out", t)
+            r.tick(t)
+
+    def offline(self):
+        return [i for i in self.eng.reviews_out if i["kind"] == "printer_offline"]
+
+    def test_offline_alert_once_and_closed_on_return(self):
+        r = self.reach(1000)
+        self.fail_for(r, 1000, 23 * 3600)
+        self.assertEqual(self.offline(), [])
+        self.fail_for(r, 1000 + 23 * 3600, 5 * 3600)
+        self.assertEqual(len(self.offline()), 1)
+        r2 = self.reach(1000 + 29 * 3600)          # service restarted: still the same outage
+        self.fail_for(r2, 1000 + 29 * 3600, 3600)
+        self.assertEqual(len(self.offline()), 1)
+        r2.seen("H2C", 1000 + 31 * 3600)
+        self.assertEqual([i for i in sync.load_reviews(self.eng.review_path) if i.get("open")], [])
+
+    def test_no_alert_right_after_sleep(self):
+        r = self.reach(1000)
+        self.fail_for(r, 1000, 1200)
+        later = 1000 + 60 * 3600                    # the PC slept for 60 hours
+        self.fail_for(r, later, 300)
+        self.assertEqual(self.offline(), [])
 
 
 class Answers(LiveBase):
