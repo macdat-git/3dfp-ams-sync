@@ -87,6 +87,19 @@ to 3DFP** in the OrcaSlicer plugin's Settings (from plugin 1.1.2; it's shown whi
 `"sync": {"auto_create": false}` in `printers.json`. The service leaves `ams_sync.json` in the plugin's data folder so the plugin
 knows to show that setting.
 
+**A spool that runs out during a print:** the OrcaSlicer plugin (1.3.0 or newer) deducts a whole print when it's sent, from the spools
+loaded then. When a spool runs out and you put in another, or AMS auto-refill switches to a backup, the service works out from the
+layer how much the old spool still printed and deducts the rest from the new one. The empty spool is set to 0 g (3DFP then moves it
+to *Empty*) instead of going to the holding location. A notification says what was deducted, and the plugin's History shows it, with
+Undo.
+- The new spool has to be identified first. An RFID spool is recognised by itself; for others, set the slot on the printer. If more
+  than one spool fits, you get the usual "Which spool is this?" item, and the grams are deducted once you answer it, also after the
+  print.
+- If you take out a spool that isn't empty and put in another, the old one gets back what it didn't use.
+- A spool that 3DFP expects to hold more than 150 g isn't taken for empty (`"sync": {"ran_out_max_left": 150}`).
+- The split is accurate to about one layer. External spool holders aren't covered, and the service has to be running during the print.
+- To turn it off: `"sync": {"split_prints": false}`.
+
 **Printers that change address:** when a printer doesn't answer at its saved IP address, the service listens for the
 announcements Bambu printers send on the local network, finds the printer by its serial number, and saves the new address in
 `printers.json`. If a printer stays unreachable for 24 hours you get a review item with a notification
@@ -109,6 +122,7 @@ Everything lives in `%APPDATA%\3dfp-ams-sync\`, so no access codes or state end 
 | `location_codes.json` | 3DFP's code for each location name seen so far |
 | `last_seen.json` | when each printer last sent a status |
 | `state.json` | slot state, learned RFID tags |
+| `prints.json` | the prints being followed, spool changes waiting for an answer, deductions not sent yet |
 | `sent.jsonl` | every update and new spool sent to 3DFP, with 3DFP's answer |
 | `dryrun.jsonl` | what dry run mode would have sent |
 | `outbox.json` | updates waiting to be retried (network, quota, missing location) |
@@ -121,7 +135,7 @@ Other tools: `probe.py` (read-only printer probe and LAN discovery), `match.py` 
 ## Tests
 
 ```powershell
-python -I tests\test_sync.py ; python -I tests\test_live.py     # no printer, API key or network needed
+python -I tests\test_sync.py ; python -I tests\test_live.py ; python -I tests\test_prints.py     # no printer, API key or network needed
 ```
 
 The fixtures are recordings from an H2C and a P2S, with serial numbers, addresses, job names and spool codes replaced by made-up values.

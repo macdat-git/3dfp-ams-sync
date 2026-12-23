@@ -18,7 +18,8 @@ the 3DFP API reference. `probe.py` and `match.py` in this folder are the read-on
 - Fit inside the 3DFP monthly quota (1000 requests, shared with the Orca plugin).
 
 **Non-goals (v1)**
-- Filament weight. The Orca plugin already deducts grams per print, so this service doesn't write weight.
+- Filament weight in general. The Orca plugin already deducts grams per print, so this service only writes weight when a spool
+  is replaced during a print (§5.6).
   RFID fill levels are used only to choose between identical spools (optional later: see §9).
 - Choosing a shelf for spools that come out. That's your call during review.
 - Controlling the printers. The service only reads, plus the standard `pushall` status request.
@@ -151,6 +152,28 @@ Errors:
 - Locations are sent as `location_code` when the code is known. If 3DFP doesn't know the code any more, the name is sent.
 - **`422 invalid_location`:** configuration error. Stop, log it, and raise a review item.
 - **Network down or `429`:** keep the update in `outbox.jsonl` and retry with backoff. Updates are never dropped.
+
+### 5.6 A spool replaced during a print
+The plugin deducts the whole print when it's sent and leaves a record in its data folder (`print_jobs.json`): per spool the grams
+taken, what 3DFP had left, and the grams used by the end of each layer.
+
+1. **Match the print:** when a print is running, take the newest record for that printer (under 12 hours old) if its layer count equals the
+   printer's `total_layer_num`. Otherwise the print isn't followed.
+2. **A slot of that print empties:** note the layer. The old spool's share is half-way between the totals at the end of the layer
+   before and of this one; it keeps growing while the printer goes on with the filament left in the tube.
+3. **Ran out or taken out?** It ran out if its filament was being printed within the last minute, or the printer reports "filament has run
+   out" (error ending in 8011), and 3DFP expects at most 150 g on it. Then it's set to 0 g and skips To Review. Otherwise
+   it goes to To Review as in 5.1 and gets back the grams it didn't use.
+4. **The new spool:** whatever goes into the slot, identified as in 5.2 and 5.3, except that an untagged spool with the same
+   settings isn't taken for the old one after a runout. Or the backup slot that AMS auto-refill switched to.
+5. **Deduct** the rest of the print from it once the print has gone on and the spool is known, even if that is after the print. If the print
+   ends without going on, nothing changes. A new spool that runs out in its turn is handled the same way.
+6. **Never twice:** weights are sent as absolute values worked out from a fresh list, and the target is saved before sending. After a lost
+   answer, the retry sees the target already there.
+7. The change goes to `spool_swaps.json` in the plugin's data folder, for its History and Undo.
+
+No real runout has been recorded yet: 2 and 3 are assumptions, tested with simulated messages only. `sync.log` gets
+the raw fields (`the printer said ...`) each time, to check them against.
 
 ## 6. Start-up and the first run
 

@@ -47,6 +47,8 @@ DEFAULTS = {
     "quota_stop": 50,            # below this, updates wait in the outbox
     "notify": True,
     "offline_alert_hours": 24,   # tell you when a printer hasn't been reachable for this long (0: never)
+    "split_prints": True,        # a spool replaced during a print: deduct the rest of the print from the new one
+    "ran_out_max_left": 150,     # a spool 3DFP expects to hold more than this (g) wasn't empty: it isn't set to 0 g
     "auto_create": True,         # a Bambu RFID spool that 3DFP doesn't have is added to 3DFP (catalog lookup + new spool)
     "external_locations": {  # 3DFP's own names; H2C 254/255 vs Spool 1/2 not verified yet
         "P2S": {"255": "Printer: P2S, External Spool"},
@@ -245,19 +247,20 @@ class SpoolStore:
         self.by_code = {r["short_code"]: r for r in rows}
         self.learn_locations(rows)
 
-    def refresh_if_stale(self, now, force=False):
+    def refresh_if_stale(self, now, force=False, low_ok=False):
+        """-> True when the list was refreshed just now. low_ok: also when the quota is low."""
         if not self.api or not self.as_of or (not force and now - self.last_refresh < self.cfg["refresh_seconds"]):
-            return
-        if self.api.remaining is not None and self.api.remaining < self.cfg["quota_low"]:
+            return False
+        if self.api.remaining is not None and self.api.remaining < self.cfg["quota_low"] and not low_ok:
             log.warning("3DFP quota low (%s left): not refreshing the spool list", self.api.remaining)
             self.last_refresh = now
-            return
+            return False
         try:
             data = self.api.get("/my/spools", {"updated_since": self.as_of})
         except Exception as e:
             log.warning("3DFP refresh failed: %s", e)
             self.last_refresh = now
-            return
+            return False
         for r in data.get("data") or []:
             self.by_code[r["short_code"]] = r
         self.learn_locations(data.get("data") or [])
@@ -266,6 +269,7 @@ class SpoolStore:
         self.as_of, self.last_refresh = data.get("as_of") or self.as_of, now
         log.info("3DFP: %d spool changes since last refresh (quota left %s)", len(data.get("data") or []),
                  self.api.remaining)
+        return True
 
     def get(self, code):
         return self.by_code.get(code)
@@ -278,6 +282,10 @@ class SpoolStore:
 
     def apply(self, op, result=None):
         sp = self.by_code.get(op["short_code"])
+        if sp and "remaining_grams" in op:
+            sp["remaining_grams"] = (result or {}).get("remaining_grams", op["remaining_grams"])
+            if result and "location" in result and "location" not in op:   # 3DFP moves an emptied spool to Empty
+                sp["location"], sp["location_code"] = result.get("location"), result.get("location_code")
         if sp and "location" in op:
             sp["location"] = (result or {}).get("location") or op["location"]
             sp["location_code"] = (result or {}).get("location_code") or self.loc_codes.get(_loc(op["location"]))
@@ -624,6 +632,7 @@ class Engine:
         self.reconcile = []
         self.dirty = False
         self.reviews_out = None  # list to collect review items (replay/tests)
+        self.prints = PrintTracker(self, None)   # follows prints for spool changes (`run` gives it the plugin's folder)
         self.creator = None      # SpoolCreator: adds unknown Bambu RFID spools to 3DFP (set by `run`)
 
     # ---------------------------------------------------------------- persistence
@@ -798,6 +807,7 @@ class Engine:
         if not pv.ready:
             pv.ready = True
             self._on_ready(pv, now)
+        self.prints.on_status(pv, pr, now)
         self.step_printer(pv, now)
 
     def tick(self, now):
@@ -807,6 +817,7 @@ class Engine:
         self.process_inbox(now)
         if hasattr(self.writer, "flush"):
             self.writer.flush(now)
+        self.prints.tick(now)
         if not self.dry_run and self.spools.last_refresh > getattr(self, "_settled_at", 0):
             self._settled_at = self.spools.last_refresh
             self.close_settled(now)
@@ -870,7 +881,9 @@ class Engine:
         if d and now >= d["deadline"] and s["state"] not in ("READING", "AWAITING"):
             s["departing"] = None
             self.dirty = True
-            if d.get("code"):
+            if d.get("code") and "ran_out" in d:
+                self._send(self._leave(d), "ran out in %s" % s["label"], now)
+            elif d.get("code"):
                 sp = self.spools.get(d["code"])
                 self._send([self._to_holding(d["code"])], "unloaded from %s" % s["label"], now)
                 self.review("unloaded", s, "%s was unloaded from %s and not seen in another slot; moved to %s."
@@ -935,14 +948,18 @@ class Engine:
     def _pull(self, s, now):
         if s["state"] == "OCCUPIED":
             if s.get("departing") and s["departing"].get("code"):  # an earlier pull still pending
-                old = s["departing"]["code"]
-                self._send([self._to_holding(old)], "unloaded from %s" % s["label"], now)
+                self._send(self._leave(s["departing"]), "unloaded from %s" % s["label"], now)
             s["departing"] = {"code": s.get("occupant"), "deadline": now + self.cfg["grace_seconds"],
                               "values": s.get("values"), "confirmed": s.get("confirmed")}
-            log.info("%s: pulled (%s); %ds before it goes to %s", s["label"],
-                     describe(self.spools.get(s["occupant"])) if s.get("occupant") else "spool not identified",
-                     self.cfg["grace_seconds"], self.cfg["holding_location"])
+            left = self.prints.pulled(s, now)
+            if left is not None:   # it ran out during a print: it's empty, so it doesn't go to the holding location
+                s["departing"]["ran_out"] = left
+            else:
+                log.info("%s: pulled (%s); %ds before it goes to %s", s["label"],
+                         describe(self.spools.get(s["occupant"])) if s.get("occupant") else "spool not identified",
+                         self.cfg["grace_seconds"], self.cfg["holding_location"])
         else:
+            self.prints.pulled(s, now)
             log.info("%s: pulled again before it was identified", s["label"])
         s.update(state="EMPTY", occupant=None, confirmed=False, t_insert=None, t_done=None, t_await=None,
                  pending_setting=None)
@@ -1003,7 +1020,7 @@ class Engine:
         return out
 
     def _resolve_rfid(self, s, iv, t, now, how_prefix=""):
-        self.spools.refresh_if_stale(now)
+        self.spools.refresh_if_stale(now, force=bool(self.prints.emptied(s)))   # its replacement may be new in 3DFP
         code, how, confirmed = None, None, True
         for x in self.slots.values():
             d = x.get("departing")
@@ -1023,7 +1040,7 @@ class Engine:
             code, how = self.tags[iv["tag"]], "known RFID tag"
         cands, not_added = [], ""
         if not code:
-            cands = self._candidates(iv, True, s)
+            cands = [c for c in self._candidates(iv, True, s) if c[1]["short_code"] != self.prints.emptied(s)]
             code, how = self._pick_rfid(cands, iv, t)
         off = self.creator.off_reason() if self.creator and not code and not cands else ""
         if off:
@@ -1064,7 +1081,7 @@ class Engine:
         return None, None
 
     def _resolve_hand(self, s, iv, now, source):
-        self.spools.refresh_if_stale(now)
+        self.spools.refresh_if_stale(now, force=bool(self.prints.emptied(s)))   # its replacement may be new in 3DFP
         occ = self.spools.get(s.get("occupant")) if s["state"] == "OCCUPIED" and s.get("occupant") else None
         if occ and self._fits(iv, occ, self.cfg["hand_max_dE"]):
             # settings corrected on the printer for the spool already there (no pull): keep it
@@ -1074,7 +1091,8 @@ class Engine:
             return
         code, how, confirmed = None, None, True
         d = s.get("departing")
-        if d and same_settings(iv, d.get("values")):
+        gone = self.prints.emptied(s)    # the spool that ran out here during a print: this one is another
+        if d and same_settings(iv, d.get("values")) and "ran_out" not in d:
             if not d.get("code"):
                 s["departing"] = None
                 s.update(state="OCCUPIED", values=iv, occupant=None, confirmed=False)
@@ -1084,15 +1102,16 @@ class Engine:
             code, how, confirmed = d["code"], "same spool back (%s, same settings)" % source, d.get("confirmed", True)
         if not code:
             moved = [x for x in self.slots.values() if x is not s and x.get("departing") and x["departing"].get("code")
+                     and "ran_out" not in x["departing"]
                      and not x["departing"]["values"].get("tag") and same_settings(iv, x["departing"]["values"])]
             if len(moved) == 1:
                 code, how = moved[0]["departing"]["code"], "moved from %s (%s)" % (moved[0]["label"], source)
         key = "%s|%s" % (iv["idx"], iv["color"])
-        if not code and key in self.learned and self.learned[key] in self.spools.by_code:
+        if not code and key in self.learned and self.learned[key] in self.spools.by_code and self.learned[key] != gone:
             code, how = self.learned[key], "your earlier answer for %s #%s" % (iv["idx"], iv["color"])
         cands = []
         if not code:
-            cands = self._candidates(iv, False, s)
+            cands = [c for c in self._candidates(iv, False, s) if c[1]["short_code"] != gone]
             if len(cands) == 1 or (len(cands) > 1 and cands[0][0] < 2 and cands[1][0] >= 5):
                 code, how = cands[0][1]["short_code"], "best colour match, dE %.1f (%s)" % (cands[0][0], source)
         if code:
@@ -1102,7 +1121,7 @@ class Engine:
 
     def _await_timeout(self, s, iv, now):
         d = s.get("departing")
-        if d and same_settings(iv, d.get("values")):
+        if (d and same_settings(iv, d.get("values"))) or self.prints.emptied(s):
             self._resolve_hand(s, iv, now, "not set within %ds; settings unchanged" % self.cfg["confirm_seconds"])
             return
         cands = self._candidates(iv, False, s)
@@ -1113,6 +1132,14 @@ class Engine:
     def _to_holding(self, code):
         return {"short_code": code, "location": self.cfg["holding_location"]}
 
+    def _leave(self, d):
+        """Ops for a spool that has left its slot: to the holding location, or 0 g when it ran out during a print (3DFP
+        then moves it to Empty). Nothing when 3DFP has it empty already."""
+        if "ran_out" not in d:
+            return [self._to_holding(d["code"])]
+        self.prints.zeroed(d["code"])
+        return [{"short_code": d["code"], "remaining_grams": 0}] if d["ran_out"] and self.spools.get(d["code"]) else []
+
     def _send(self, ops, why, now):
         self.writer.send(ops, why, now)
 
@@ -1121,10 +1148,12 @@ class Engine:
         ops, gone = [], set()
         d = s.get("departing")
         if d and d.get("code") and d["code"] != keep:
-            ops.append(self._to_holding(d["code"]))
+            ops += self._leave(d)
             gone.add(d["code"])
-            self.review("replaced", s, "%s was replaced in %s by %s; moved to %s." % (
-                describe(self.spools.get(d["code"])), s["label"], why, self.cfg["holding_location"]), now, spool=d["code"])
+            if "ran_out" not in d:
+                self.review("replaced", s, "%s was replaced in %s by %s; moved to %s." % (
+                    describe(self.spools.get(d["code"])), s["label"], why, self.cfg["holding_location"]), now,
+                    spool=d["code"])
         s["departing"] = None
         if s["state"] == "OCCUPIED" and s.get("occupant") and s["occupant"] != keep and s["occupant"] not in gone:
             ops.append(self._to_holding(s["occupant"]))
@@ -1165,6 +1194,7 @@ class Engine:
         self.dirty = True
         log.info("%s: %s -> %s", s["label"], describe(sp), how)
         self._send(ops, "%s: %s, %s" % (s["label"], code, how), now)
+        self.prints.assigned(s, code, now)
 
     def _unidentified(self, s, iv, now, what, cands):
         ops = self._displace(s, None, now, "an unidentified spool")
@@ -1174,8 +1204,393 @@ class Engine:
         top = [c[1]["short_code"] for c in cands[:8]]
         self.review("unknown_spool", s, "Which spool is in %s? %s. %d possible: %s" % (
             s["label"], what, len(cands), ", ".join(describe(c[1]) for c in cands[:4]) + (" ..." if len(cands) > 4 else "")
-            if cands else "none in 3DFP"), now, candidates=top)
+            if cands else "none in 3DFP") + self.prints.waiting_text(s), now, candidates=top)
         self._send(ops, "%s: unidentified spool" % s["label"], now)
+
+
+# =============================================================================== prints: a spool replaced part-way
+JOBS_FILE, SWAPS_FILE = "print_jobs.json", "spool_swaps.json"   # in the Orca plugin's data folder
+
+
+def fed_slots(pr):
+    """The AMS slots whose filament is loaded in a nozzle now, as {(ams_id, slot)}; None when the message doesn't say.
+    `snow` is ams_id * 256 + slot on every extruder; older printers only have tray_now (ams_id * 4 + slot)."""
+    info = ((pr.get("device") or {}).get("extruder") or {}).get("info")
+    out = set()
+    if isinstance(info, list) and any("snow" in e for e in info):
+        for e in info:
+            v = int(e.get("snow", 65535))
+            if v >> 8 < 254 and v & 255 < 254:
+                out.add((v >> 8, v & 255))
+        return out
+    try:
+        v = int((pr.get("ams") or {}).get("tray_now"))
+    except (TypeError, ValueError):
+        return None
+    if v < 16:
+        out.add((v // 4, v % 4))
+    elif 128 <= v < 254:
+        out.add((v, 0))
+    return out
+
+
+class PrintTracker:
+    """When a spool runs out (or is swapped) during a print, the rest of that print is deducted from its replacement.
+
+    The Orca plugin deducts a whole print when it's sent, from the spools loaded then, and leaves print_jobs.json: each
+    spool's grams by the end of each layer. This follows the print on the printer. A slot that empties marks the layer. When
+    the new spool is known (same slot, or another slot by AMS auto-refill) and the print has gone on, the new spool
+    is charged with what the print still needed. A spool that ran out is set to 0 g; one that was only swapped gets back
+    what it didn't use. The result goes to spool_swaps.json, which the plugin shows in its history."""
+    ACTIVE = ("RUNNING", "PAUSE", "PREPARE", "SLICING")
+    FED_SECONDS = 60
+    RUNOUT = 0x8011      # the last four digits of the printer's "filament has run out" errors (0700-8011, 0701-8011, ...)
+    RETRY = [60, 120, 300, 600, 1800]
+
+    def __init__(self, eng, folder):
+        self.eng, self.folder = eng, folder
+        self.path = os.path.join(eng.data, "prints.json")
+        st = load_json(self.path, {}) if folder else {}
+        self.prints = st.get("prints", {})   # printer -> {"key", "state", "layer", "job", "groups", "pending"}
+        self.due = st.get("due", [])         # deductions that aren't confirmed by 3DFP yet
+        self.used_jobs = st.get("used_jobs", [])
+        self.fed, self.dirty, self.jobs_at = {}, False, None
+
+    def save(self):
+        if self.dirty and self.folder:
+            save_json(self.path, {"prints": self.prints, "due": self.due, "used_jobs": self.used_jobs[-50:]})
+            self.dirty = False
+
+    # ---------------------------------------------------------------- following a print
+    def on_status(self, pv, pr, now):
+        if not self.folder or not pr.get("gcode_state"):
+            return
+        state = str(pr["gcode_state"]).upper()
+        ident_ = _nz(pr.get("subtask_id")) or "%s|%s" % (pr.get("gcode_file"), pr.get("subtask_name"))
+        p = self.prints.get(pv.name)
+        fed = fed_slots(pr)
+        if state == "RUNNING":       # not in a pause: a spool taken out then was swapped, unless the printer says it ran out
+            for slot in fed or ():
+                self.fed[(pv.name,) + slot] = now
+        self.raw = {"gcode_state": state, "loaded": sorted(fed or ()), "tray_now": (pr.get("ams") or {}).get("tray_now"),
+                    "exist": (pr.get("ams") or {}).get("tray_exist_bits"), "print_error": pr.get("print_error"),
+                    "layer": pr.get("layer_num"), "hms": pr.get("hms")}
+        if state in self.ACTIVE and (p is None or p["key"] != ident_ or p["state"] not in self.ACTIVE):
+            if p:
+                self._ended(pv.name, p, now)
+            keep = p["pending"] if p else {}     # a replacement that still has to be identified
+            p = self.prints[pv.name] = {"key": ident_, "state": state, "t": now, "layer": 0, "job": None, "groups": [],
+                                        "pending": {}, "old": (p or {}).get("old", []) + list(keep.values())}
+            self.dirty, self.jobs_at = True, None
+        if p is None:
+            return
+        try:
+            error = int(pr.get("print_error") or 0) & 0xFFFF == self.RUNOUT
+        except (TypeError, ValueError):
+            error = False
+        if error and not p.get("runout"):
+            p["runout"] = [list(k[1:]) for k in self._fed_last(pv.name)] or [[-1, -1]]
+            self.dirty = True
+        elif state == "RUNNING" and not error and p.get("runout"):
+            p["runout"], self.dirty = None, True
+        if state in self.ACTIVE:
+            try:
+                layer, total = int(pr.get("layer_num") or 0), int(pr.get("total_layer_num") or 0)
+            except (TypeError, ValueError):
+                layer, total = 0, 0
+            if state == "RUNNING":
+                if p["job"] is None:
+                    self._attach(pv, p, total, now)
+                if layer != p["layer"]:
+                    p["layer"], self.dirty = layer, True
+            for x in p["pending"].values():
+                self._follow(pv, p, x, state, fed, now)
+        elif p["state"] in self.ACTIVE:
+            self._ended(pv.name, p, now)
+        if state != p["state"]:
+            p["state"], self.dirty = state, True
+
+    def _attach(self, pv, p, total, now):
+        """Find the plugin's record of this print: this printer's newest one, with the same number of layers."""
+        path = os.path.join(self.folder, JOBS_FILE)
+        try:
+            at = os.path.getmtime(path)
+        except OSError:
+            return
+        if (at, total, pv.name) == self.jobs_at:   # looked at already, and nothing changed
+            return
+        self.jobs_at = (at, total, pv.name)
+        jobs = [j for j in load_json(path, []) if (j.get("printer") or "").lower() == pv.name.lower()
+                and j.get("id") not in self.used_jobs and not j.get("undone") and 0 <= now + 60 - j.get("t", 0) < 12 * 3600]
+        job = jobs[-1] if jobs else None
+        if not job or not total or job.get("layers") != total:
+            return
+        p["job"] = {"id": job["id"], "layers": total}
+        for g in job["spools"]:
+            slot = next((k for k, s in self.eng.slots.items() if k.startswith(pv.name + "|")
+                         and g["code"] in (s.get("occupant"), (s.get("departing") or {}).get("code"))), None)
+            if slot:
+                p["groups"].append({"code": g["code"], "name": g.get("name") or "", "slot": slot, "start": 0.0,
+                                    "took": float(g["took"]), "after": g.get("after"), "used": g["used"]})
+        self.used_jobs.append(job["id"])
+        self.dirty = True
+        log.info("%s: following the print (%d layers): %s", pv.name, total,
+                 ", ".join("%s %.0f g" % (g["code"], g["used"][-1]) for g in p["groups"]) or "no spool in a known slot")
+
+    def _fed_last(self, name):
+        """The slots that were printing until the last status with filament loaded."""
+        times = {k: t for k, t in self.fed.items() if k[0] == name}
+        last = max(times.values(), default=0)
+        return [k for k, t in times.items() if t == last]
+
+    @staticmethod
+    def used_at(g, layer):
+        """Grams used while printing this layer: half-way between the end of the one before and its own end."""
+        u = g["used"]
+        n = max(0, min(int(layer), len(u) - 1))
+        return round((u[max(0, n - 1)] + u[n]) / 2, 2)
+
+    # ---------------------------------------------------------------- a slot empties
+    def pulled(self, s, now):
+        """Called when a slot empties, before it's cleared. -> grams 3DFP still shows on the spool when it ran out during
+        a print, else None."""
+        key = next((k for k, x in self.eng.slots.items() if x is s), None)
+        if not self.folder or not key:
+            return None
+        name = key.split("|")[0]
+        p = self.prints.get(name) or {}
+        x = next((q for q in [(p.get("pending") or {}).get(key)] + [o for o in p.get("old", []) if o["slot"] == key] if q), None)
+        if x:
+            x.pop("new", None)
+            _n, _kind, ams, slot = key.split("|")
+            if x["resumed"] and p.get("state") in self.ACTIVE and x in p["pending"].values() \
+                    and self.fed.get((name, int(ams), int(slot)), 0) <= x.get("t_in", 0):
+                x["resumed"], self.dirty = False, True      # taken out again before the print used it
+            if x["resumed"]:   # the replacement left before anyone knew which spool it was
+                self.eng.review("sync_problem", s, "The spool that replaced %s in %s during a print was never identified, so "
+                                "%.0f g hasn't been deducted from it." % (x["g"]["code"], s["label"],
+                                                                        x["g"]["used"][-1] - x["x"]), now)
+                self._drop(name, x)
+            return None
+        if p.get("state") not in ("RUNNING", "PAUSE") or not s.get("occupant"):
+            return None
+        g = next((g for g in p["groups"] if g["slot"] == key and g["code"] == s["occupant"]), None)
+        if not g:
+            return None
+        used = self.used_at(g, p["layer"])
+        if g["used"][-1] - used < 0.5:
+            return None            # its part of the print is done
+        _n, _kind, ams, slot = key.split("|")
+        fed = (now - self.fed.get((name, int(ams), int(slot)), -1e9) <= self.FED_SECONDS
+               or [int(ams), int(slot)] in (p.get("runout") or []))
+        left = max(0.0, g["took"] + float(g["after"] or 0) - (used - g["start"]))
+        ran_out = fed and left <= self.cfg["ran_out_max_left"]
+        p["pending"][key] = {"slot": key, "g": g, "layer": p["layer"], "x": used, "fed": fed, "ran_out": ran_out,
+                             "loaded": [list(k[1:]) for k, t in self.fed.items() if k[0] == name and now - t <= self.FED_SECONDS],
+                             "values": s.get("values"), "resumed": False, "zeroed": False, "job": p["job"], "t": now}
+        self.dirty = True
+        log.info("%s: %s %s during a print, at layer %s of %s: about %.0f g of %.0f g used, %.0f g to go", s["label"],
+                 g["code"], "ran out" if ran_out else "was taken out", p["layer"], p["job"]["layers"], used,
+                 g["used"][-1], g["used"][-1] - used)
+        log.info("%s: the printer said %s", s["label"], json.dumps(getattr(self, "raw", None)))
+        return float(g["after"] or 0) if ran_out else None
+
+    @property
+    def cfg(self):
+        return self.eng.cfg
+
+    def _follow(self, pv, p, x, state, fed, now):
+        """While the print goes on: the tail of the old filament, AMS auto-refill, and a refilled slot."""
+        if state != "RUNNING" or x["resumed"]:
+            return
+        ams, slot = (int(v) for v in x["slot"].split("|")[2:])
+        if pv.bits["tray_exist_bits"] >> exist_bit(ams, slot) & 1:
+            x["resumed"] = self.dirty = True
+            x["t_in"] = now
+            return
+        if x["fed"] and x["ran_out"]:       # AMS auto-refill: another slot with the same filament has taken over
+            for a, b in fed or ():
+                key = "%s|ams|%d|%d" % (pv.name, a, b)
+                s = self.eng.slots.get(key)
+                if ([a, b] not in x["loaded"] and s and s["state"] == "OCCUPIED" and same_settings(s["values"], x["values"])
+                        and not any(g["slot"] == key for g in p["groups"])):
+                    x["resumed"] = self.dirty = True
+                    log.info("%s: AMS auto-refill took over from %s", s["label"], self.eng.slots[x["slot"]]["label"])
+                    x["backup"] = key
+                    return
+        used = self.used_at(x["g"], p["layer"])     # still printing with what's left in the tube
+        if used != x["x"]:
+            x.update(x=used, layer=p["layer"])
+            self.dirty = True
+
+    def _ended(self, name, p, now):
+        for key, x in list(p["pending"].items()):
+            if not x["resumed"]:
+                del p["pending"][key]
+                self.dirty = True
+                log.info("%s: the print ended without a new spool; nothing more deducted", self.eng.slots[key]["label"])
+
+    # ---------------------------------------------------------------- the new spool is known
+    def _waiting(self, key):
+        p = self.prints.get(key.split("|")[0]) or {}
+        return [x for x in list((p.get("pending") or {}).values()) + p.get("old", []) if x["slot"] == key and not x.get("backup")]
+
+    def _key_of(self, s):
+        return next((k for k, x in self.eng.slots.items() if x is s), "")
+
+    def emptied(self, s):
+        """The spool that ran out in this slot during a print, while its replacement isn't known yet."""
+        return next((x["g"]["code"] for x in self._waiting(self._key_of(s)) if x["ran_out"]), None)
+
+    def waiting_text(self, s):
+        x = next(iter(self._waiting(self._key_of(s))), None)
+        return " It replaced %s during a print: %.0f g will be deducted from the spool you name." % (
+            x["g"]["code"], x["g"]["used"][-1] - x["x"]) if x else ""
+
+    def zeroed(self, code):
+        for p in self.prints.values():
+            for x in list(p["pending"].values()) + p.get("old", []):
+                if x["g"]["code"] == code:
+                    x["zeroed"] = self.dirty = True
+
+    def assigned(self, s, code, now):
+        """The engine knows which spool is in this slot now."""
+        for x in self._waiting(self._key_of(s)):
+            if code == x["g"]["code"]:     # the same spool went back in
+                if x["zeroed"] and x["g"]["after"]:
+                    self.eng._send([{"short_code": code, "remaining_grams": int(round(x["g"]["after"]))}],
+                                   "%s: the same spool is back, not empty" % s["label"], now)
+                self._drop(x["slot"].split("|")[0], x)
+            else:
+                x["new"], self.dirty = code, True
+
+    def _drop(self, name, x):
+        p = self.prints[name]
+        p["pending"] = {k: v for k, v in p["pending"].items() if v is not x}
+        p["old"] = [v for v in p.get("old", []) if v is not x]
+        self.dirty = True
+
+    def tick(self, now):
+        if not self.folder:
+            return
+        for name, p in self.prints.items():
+            for x in list(p["pending"].values()) + p.get("old", []):
+                if x.get("backup"):
+                    x["new"] = (self.eng.slots.get(x["backup"]) or {}).get("occupant")
+                if x.get("new") and x["resumed"]:
+                    self._split(name, p, x, now)
+        for d in list(self.due):
+            if now >= d.get("next", 0):
+                self._deduct(d, now)
+        self.save()
+
+    def _split(self, name, p, x, now):
+        """Queue the change: the rest of the print goes to the new spool, which may run out in its turn."""
+        g, total = x["g"], x["g"]["used"][-1]
+        rest, spent = round(total - x["x"], 2), round(x["x"] - g["start"], 2)
+        self._drop(name, x)
+        slot = x.get("backup") or x["slot"]
+        self.due.append({"id": "swap-%s-%d" % (x["job"]["id"], int(x["t"])), "job": x["job"]["id"], "printer": name,
+                         "layer": x["layer"], "layers": x["job"]["layers"], "slot": self.eng.slots[slot]["label"],
+                         "old": g["code"], "old_name": g["name"], "ran_out": x["ran_out"], "left": g["after"],
+                         "back": 0 if x["ran_out"] else max(0.0, round(g["took"] - spent, 1)),
+                         "new": x["new"], "rest": rest, "tries": 0})
+        if g in p["groups"]:
+            sp = self.eng.spools.get(x["new"]) or {}
+            p["groups"].remove(g)
+            p["groups"].append({"code": x["new"], "name": self._name(sp), "slot": slot, "start": x["x"],
+                                "took": min(rest, float(sp.get("remaining_grams") or 0)),
+                                "after": max(0, (sp.get("remaining_grams") or 0) - rest), "used": g["used"]})
+
+    @staticmethod
+    def _name(sp):
+        return " ".join(str(v) for v in (sp.get("material"), sp.get("material_type"), sp.get("color")) if v)
+
+    # ---------------------------------------------------------------- 3DFP
+    def _undone(self, job):
+        return any(j.get("id") == job and j.get("undone") for j in load_json(os.path.join(self.folder, JOBS_FILE), []))
+
+    def _later(self, d, now, why):
+        d["next"] = now + self.RETRY[min(d["tries"], len(self.RETRY) - 1)]
+        d["tries"] += 1
+        self.dirty = True
+        log.warning("deducting %.0f g from %s waits (%s); retry at %s", d["rest"], d["new"], why, hhmmss(d["next"]))
+
+    def _deduct(self, d, now):
+        """Weights are sent as absolute values worked out from a fresh list, and remembered before sending, so a request
+        whose answer got lost is never deducted twice."""
+        eng, spools = self.eng, self.eng.spools
+        if self._undone(d["job"]):
+            log.info("the print's deduction was undone: nothing deducted from %s", d["new"])
+            self.due.remove(d)
+            self.dirty = True
+            return
+        if not eng.dry_run:
+            if getattr(eng.writer, "outbox", None):
+                return self._later(d, now, "earlier updates are waiting")
+            if not spools.refresh_if_stale(now, force=True, low_ok=True):
+                return self._later(d, now, "the spool list couldn't be refreshed")
+        sent, ops, rows = d.get("sent") or {}, [], []
+        for code, change in ((d["new"], -d["rest"]), (d["old"], d["back"])):
+            sp = spools.get(code)
+            if not change or not sp:
+                if code == d["new"]:
+                    eng.review("sync_problem", None, "%s isn't in 3DFP any more: %.0f g not deducted." % (code, d["rest"]), now)
+                continue
+            have = float(sp.get("remaining_grams") or 0)
+            before, target = sent.get(code) or (have, None)
+            if target is None or (have < target if change > 0 else have > target):   # not sent yet, or it didn't arrive
+                before, target = have, int(round(max(0, min(10000, have + change))))
+                if target != have:
+                    ops.append({"short_code": code, "remaining_grams": target})
+            sent[code] = [before, target]
+            rows.append((code, sp, before, target))
+        d["sent"], self.dirty = sent, True
+        self.save()
+        if ops:
+            if eng.dry_run:
+                eng.writer.send(ops, "%s: spool replaced during a print" % d["slot"], now)
+            else:
+                try:
+                    res = eng.writer._request(ops)
+                except Transient as e:
+                    return self._later(d, now, str(e))
+                append_jsonl(eng.writer.sent_path, {"t": hhmmss(now), "why": "spool replaced during a print", "ops": ops,
+                                                    "results": res})
+                for op, r in zip(ops, res):
+                    if r.get("error"):
+                        eng.review("sync_problem", None, "3DFP refused the update for %s (%s): %s" % (
+                            op["short_code"], json.dumps(op), r["error"].get("message")), now, spool=op["short_code"])
+                        rows = [w for w in rows if w[0] != op["short_code"]]
+                    else:
+                        spools.apply(op, r)
+        self.due.remove(d)
+        self._record(d, rows, now)
+
+    def _record(self, d, rows, now):
+        items = [{"code": code, "name": self._name(sp), "grams": round(before - target, 1), "after": target,
+                  "location": sp.get("location"), "location_code": sp.get("location_code")}
+                 for code, sp, before, target in rows if before != target]
+        if d["ran_out"] and d["left"]:
+            sp = self.eng.spools.get(d["old"]) or {}
+            items.append({"code": d["old"], "name": d["old_name"] or self._name(sp), "grams": float(d["left"]), "after": 0,
+                          "location": "Shelf", "location_code": None})
+        got = next((before - target for code, _sp, before, target in rows if code == d["new"]), 0)
+        what = "%s %s at layer %s of %s" % (d["old"], "ran out" if d["ran_out"] else "was replaced", d["layer"], d["layers"])
+        text = "%s. %.0f g deducted from %s, now in %s%s." % (
+            what, got, describe(self.eng.spools.get(d["new"])), d["slot"],
+            "" if got >= d["rest"] - 1 else " (the print needed %.0f g)" % d["rest"])
+        log.info("%s: %s", d["printer"], text)
+        self.eng.notify(("[dry run] " if self.eng.dry_run else "") + "3DFP sync: " + d["slot"], text)
+        if items and not self.eng.dry_run:
+            path = os.path.join(self.folder, SWAPS_FILE)
+            old = load_json(path, [])
+            try:
+                save_json(path, (old if isinstance(old, list) else [])[-49:] + [{
+                    "id": d["id"], "kind": "swap", "source": "AMS Sync", "printer": d["printer"], "note": what,
+                    "when": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "items": items}])
+            except OSError as e:
+                log.warning("couldn't write %s for the Orca plugin: %s", SWAPS_FILE, e)
 
 
 # =============================================================================== running
@@ -1359,6 +1774,9 @@ def cmd_run(args):
         eng.creator = SpoolCreator(api, spools, cfg, DATA, dry_run=not live)
         eng.creator.enabled = plugin_add_spools
     write_plugin_marker(cfg, time.time())
+    folder = os.path.dirname(match.plugin_settings_path())
+    if cfg.get("split_prints", True) and os.path.isdir(folder):
+        eng.prints = PrintTracker(eng, folder)
     log.info("%s %s", "LIVE: updates are sent to 3DFP." if live else "DRY RUN: nothing will be sent to 3DFP.",
              "First run: slots will be compared with 3DFP." if eng.first_run else "Continuing from saved state.")
     reach = Reach(eng, cfg, DATA, [p.get("name") or p.get("serial") for p in printers], time.time())

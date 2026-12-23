@@ -30,12 +30,16 @@ class FakeApi:
         self.changes = []              # rows returned by GET updated_since
         self.codes = {}                # location_code -> location name, as 3DFP has them now
         self.occupied = {}             # location -> spool in it: answers 409 with occupant_short_code
+        self.weights = False           # GET returns the spools as 3DFP has them now
+        self.lose_answers = 0          # updates that are applied, but whose answer gets lost
         self.full = set()              # locations that are full: 409 without details
         with open(spools_file, encoding="utf-8") as f:
             self.data = {s["short_code"]: dict(s) for s in json.load(f)["data"]}
 
     def get(self, path, params=None):
         self.calls.append(("GET", path, params))
+        if self.weights:
+            return {"data": [dict(s) for s in self.data.values()], "as_of": "2026-11-23T16:00:00Z"}
         return {"data": self.changes, "as_of": "2026-11-23T16:00:00Z"}
 
     def patch(self, path, body):
@@ -45,6 +49,13 @@ class FakeApi:
             raise urllib.error.URLError("network down")
         out = []
         for op in body:
+            if "remaining_grams" in op and "location" not in op and "location_code" not in op:
+                sp = self.data[op["short_code"]]
+                sp["remaining_grams"] = op["remaining_grams"]
+                if not op["remaining_grams"]:
+                    sp["location"], sp["location_code"] = "Empty", None
+                out.append({k: sp.get(k) for k in ("short_code", "location", "location_code", "remaining_grams")})
+                continue
             loc = op.get("location")
             if "location_code" in op:
                 loc = self.codes.get(op["location_code"])
@@ -72,6 +83,9 @@ class FakeApi:
             else:
                 self.data[op["short_code"]]["location"] = loc
                 out.append({"short_code": op["short_code"], "location": loc})
+        if self.lose_answers:
+            self.lose_answers -= 1
+            raise urllib.error.URLError("timed out")
         return {"data": out}
 
     def patches(self):
