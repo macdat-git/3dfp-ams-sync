@@ -89,11 +89,15 @@ Times come from the captures. The H2C sends full status every 1–2 s, so nothin
 The read finishes about 20 s after insertion (`tray_reading_bits`, then `tray_read_done_bits`, and the slot reappears with a
 non-zero `tag_uid` and `tray_uuid`). The fill level `remain` arrives about 20 s after that, so wait up to 60 s for it.
 
-1. **Known tag** (in the local tag map): that's the spool.
-2. **Unknown tag:** look for candidates among spools with filament left:
+1. **Known tag or spool ID** (in the local tag map, or `bambu_tray_uuid` in 3DFP): that's the spool. A Bambu spool has a tag on
+   each side with its own `tag_uid`; `tray_uuid` is the same on both, so it decides. The other side's tag is only remembered
+   locally, because 3DFP stores one tag per spool.
+2. **Unknown tag:** if 3DFP has exactly one spool in this slot, not the one that just left it, and it's among the
+   candidates below, that's the spool (you set it there). Otherwise look for candidates among spools with filament left:
    - the same material, and colour within ΔE < 3 of the printer's colour
    - a matching `bambu_filament_id` scores better
-   - a spool that 3DFP already shows in another printer slot is excluded (it's in use)
+   - a spool that 3DFP already shows in another printer slot is excluded (it's in use), and so is one that 3DFP has with
+     another spool ID
 
    Then decide:
    - one candidate → that's the spool
@@ -112,7 +116,9 @@ non-zero `tag_uid` and `tray_uuid`). The fill level `remain` arrives about 20 s 
      ambiguously, a filament you already have with grams left (a duplicate is more likely than a new spool), an AMS
      reading of 0%, or quota below `quota_low`. Hand-set spools are never created.
    - otherwise → review item "Which spool is this? (tag 3DB7703F…, red PLA Basic, ~210 g)" with the candidates listed.
-     The slot location stays empty in 3DFP until you answer.
+     The slot location stays empty in 3DFP until you answer, or until you put a matching spool there in 3DFP yourself. To see
+     that, the spool list is refreshed 10 and 30 minutes, 1, 2, 4, 8 and 24 hours after the previous check (`recheck_minutes`), one
+     request each for all open slots together, and at any other refresh. The question is then closed.
 3. Once identified, the service writes `bambu_tag_id` and `bambu_spool_id` to the spool in 3DFP and adds the tag to the local map.
    After that, the tag is matched exactly. (The 3DFP spool list doesn't return tag IDs, so the local map is
    the working copy and 3DFP keeps the long-term record.)
@@ -128,7 +134,9 @@ look the same as the old one going back in, so the service doesn't act on the re
    - Otherwise, match on material and colour, ΔE < 10. (Your colours are approximate, for example the C-1 Ocean Blue is ΔE 9.5.)
      Earlier review answers are checked first: if you've told the service that `GFSNL08 + #F72323` is
      spool X, it uses X. If one spool matches, that's it. Otherwise → review item with the candidates.
-3. No confirmation after 10 minutes, and the values equal the previous occupant's: assume the same spool, OCCUPIED (unconfirmed),
+   - A spool that you set in this slot in 3DFP goes before those answers, if it matches the printer's settings.
+3. No confirmation after 10 minutes: the spool list is refreshed, and a matching spool that you set in this slot in 3DFP is used.
+4. No confirmation after 10 minutes, and the values equal the previous occupant's: assume the same spool, OCCUPIED (unconfirmed),
    no 3DFP change. Log it so it can be checked.
 
 Bambu filament codes for third-party presets (e.g. `GFSNL08`) don't match 3DFP's generic codes for those

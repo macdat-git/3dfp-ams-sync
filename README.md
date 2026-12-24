@@ -76,6 +76,9 @@ python -I sync.py rescan [--apply] [--choose N=CODE|keep|none ...] [--any-identi
 python -I sync.py mode live|dry_run              # then restart the task
 ```
 
+Instead of answering "Which spool is this?" here, you can put the spool in that AMS location in 3DFP. The service notices within about
+10 minutes at first, later less often, and remembers its RFID tag. The spool has to match the filament the printer reports.
+
 Review items also show as Windows notifications. A pulled spool waits 5 minutes before it goes to the holding location, so moving
 a spool to another slot or reseating it changes nothing.
 

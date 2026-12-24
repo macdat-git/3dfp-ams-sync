@@ -43,6 +43,7 @@ DEFAULTS = {
     "rfid_max_dE": 3.0,
     "hand_max_dE": 10.0,
     "refresh_seconds": 900,      # refresh the spool list (changes only) at most this often, and only on events
+    "recheck_minutes": [10, 30, 60, 120, 240, 480, 1440],   # after "which spool is this?": see if you set it in 3DFP
     "quota_low": 150,            # below this, stop refreshing the spool list
     "quota_stop": 50,            # below this, updates wait in the outbox
     "notify": True,
@@ -101,6 +102,12 @@ def same_settings(a, b):
 
 def same_ident(a, b):
     return bool(a and b) and same_settings(a, b) and a.get("tag") == b.get("tag")
+
+
+def same_rfid(a, b):
+    """The same Bambu spool: it has an RFID tag on each side with a different tag_uid, and one tray_uuid for both."""
+    a, b = a or {}, b or {}
+    return bool((a.get("tag") and a["tag"] == b.get("tag")) or (a.get("uuid") and a["uuid"] == b.get("uuid")))
 
 
 def unit_label(ams_id):
@@ -624,7 +631,7 @@ class Engine:
         self.first_run = st is None
         st = st or {}
         self.slots = st.get("slots", {})
-        self.tags = st.get("tags", {})          # RFID tag_uid -> short code
+        self.tags = st.get("tags", {})          # RFID tag_uid, and tray_uuid -> short code
         self.learned = st.get("learned", {})    # "idx|COLOR" -> short code (from your review answers)
         self.review_seq = max(st.get("review_seq", 0), max((i["id"] for i in load_reviews(self.review_path)), default=0))
         self.inbox_offset = st.get("inbox_offset", 0)
@@ -633,6 +640,8 @@ class Engine:
         self.dirty = False
         self.reviews_out = None  # list to collect review items (replay/tests)
         self.prints = PrintTracker(self, None)   # follows prints for spool changes (`run` gives it the plugin's folder)
+        self._rechecks = {}      # slot label -> (checks done, time of the last one), for slots with an unknown spool
+        self._looked_at = 0      # the spool list's refresh time when 3DFP was last checked for those slots
         self.creator = None      # SpoolCreator: adds unknown Bambu RFID spools to 3DFP (set by `run`)
 
     # ---------------------------------------------------------------- persistence
@@ -686,9 +695,45 @@ class Engine:
             log.warning("assign: %s is %s, not loaded; nothing done", s["label"], s["state"])
             return
         self._assign(s, code, s["values"] or {}, "assigned by you", now, learn_tag=True)
-        for i in load_reviews(self.review_path):  # a pending "which spool is this?" for that slot is answered
+        self._close_question(s, "assigned %s" % code, now)
+
+    def _close_question(self, s, how, now):
+        """A pending "which spool is this?" for that slot is answered."""
+        for i in load_reviews(self.review_path):
             if i.get("open") and i["kind"] == "unknown_spool" and i.get("slot") == s["label"]:
-                self.close_review(i["id"], "assigned %s" % code, now)
+                self.close_review(i["id"], how, now)
+
+    def _set_in_3dfp(self, s, iv, cands, exclude=()):
+        """The spool you put in this slot in 3DFP yourself: the only one there, and it matches what the printer reports."""
+        there = [q["short_code"] for q in self.spools.at(s["location"])]
+        if len(there) != 1 or there[0] in exclude or there[0] not in {c[1]["short_code"] for c in cands}:
+            return None
+        return there[0]
+
+    def check_unknown(self, now):
+        """Slots whose spool wasn't identified: take the one you set there in 3DFP since. The list is refreshed for that at
+        growing intervals (recheck_minutes), because every refresh is an API request."""
+        unknown = [s for s in self.slots.values() if s["state"] == "OCCUPIED" and not s.get("occupant") and s.get("values")
+                   and (s["values"].get("type") or s["values"].get("tag"))]
+        labels = {s["label"] for s in unknown}
+        self._rechecks = {k: v for k, v in self._rechecks.items() if k in labels}
+        steps, due = self.cfg.get("recheck_minutes") or [], False
+        for k in labels:
+            n, t = self._rechecks.setdefault(k, (0, now))
+            if n < len(steps) and now - t >= steps[n] * 60:
+                self._rechecks[k] = (n + 1, now)
+                due = True
+        if due:
+            self.spools.refresh_if_stale(now, force=True)
+        if not unknown or self.spools.last_refresh <= self._looked_at:
+            return
+        self._looked_at = self.spools.last_refresh
+        for s in unknown:
+            iv = s["values"]
+            code = self._set_in_3dfp(s, iv, self._candidates(iv, bool(iv.get("tag")), s))
+            if code:
+                self._assign(s, code, iv, "set in 3DFP", now, learn_tag=True)
+                self._close_question(s, "set in 3DFP: %s" % code, now)
 
     def _answer(self, item, value, now):
         if item["kind"] == "unknown_spool":
@@ -821,6 +866,7 @@ class Engine:
         if not self.dry_run and self.spools.last_refresh > getattr(self, "_settled_at", 0):
             self._settled_at = self.spools.last_refresh
             self.close_settled(now)
+        self.check_unknown(now)
         self.save()
 
     # ---------------------------------------------------------------- first status / first run
@@ -929,7 +975,13 @@ class Engine:
                 self._await_timeout(s, iv, now)
             return
         if st == "OCCUPIED" and s["values"] is not None and (iv["type"] or iv["tag"]):
-            if iv["tag"] and iv["tag"] != s["values"].get("tag"):
+            if iv["tag"] and iv["tag"] != s["values"].get("tag") and same_rfid(iv, s["values"]):
+                log.info("%s: the same spool, read from its other side (tag %s)", s["label"], iv["tag"])
+                s["values"] = iv
+                if s.get("occupant") and s.get("confirmed"):
+                    self.tags[iv["tag"]] = s["occupant"]
+                self.dirty = True
+            elif iv["tag"] and iv["tag"] != s["values"].get("tag"):
                 # a different tag without a pull in between: treat as a swap and wait for the fill level as usual
                 log.info("%s: RFID tag changed in place", s["label"])
                 self._pull(s, now)
@@ -998,6 +1050,8 @@ class Engine:
         for sp in self.spools.all():
             if (sp.get("remaining_grams") or 0) <= 0 or sp["short_code"] in in_use:
                 continue
+            if rfid and iv.get("uuid") and self._uuid(sp) not in ("", iv["uuid"].upper()):
+                continue   # 3DFP knows this spool by another RFID spool ID
             mat = (sp.get("material") or "").upper()
             if iv["type"] and mat and not (mat == iv["type"] or mat.startswith(iv["type"])):
                 continue
@@ -1019,12 +1073,24 @@ class Engine:
         out.sort(key=lambda c: c[0])
         return out
 
+    def _known_rfid(self, iv):
+        """The spool with this RFID tag or, from its other side, this tray_uuid: as learned here, or as 3DFP has it."""
+        for k in (iv.get("tag"), iv.get("uuid")):
+            if k and self.tags.get(k) in self.spools.by_code:
+                return self.tags[k]
+        hits = [sp["short_code"] for sp in self.spools.all() if iv.get("uuid") and self._uuid(sp) == iv["uuid"].upper()]
+        return hits[0] if len(hits) == 1 else None
+
+    @staticmethod
+    def _uuid(sp):
+        return str(((sp or {}).get("spool_properties") or {}).get("bambu_tray_uuid") or "").upper()
+
     def _resolve_rfid(self, s, iv, t, now, how_prefix=""):
         self.spools.refresh_if_stale(now, force=bool(self.prints.emptied(s)))   # its replacement may be new in 3DFP
         code, how, confirmed = None, None, True
         for x in self.slots.values():
             d = x.get("departing")
-            if d and d.get("values") and d["values"].get("tag") == iv["tag"]:
+            if d and same_rfid(iv, d.get("values")):
                 if not d.get("code"):
                     if x is s:  # same unidentified spool back
                         s["departing"] = None
@@ -1036,12 +1102,14 @@ class Engine:
                 code, confirmed = d["code"], d.get("confirmed", True)
                 how = "same spool back" if x is s else "moved from %s" % x["label"]
                 break
-        if not code and iv["tag"] in self.tags and self.tags[iv["tag"]] in self.spools.by_code:
-            code, how = self.tags[iv["tag"]], "known RFID tag"
+        if not code and self._known_rfid(iv):
+            code, how = self._known_rfid(iv), "known RFID tag" if iv["tag"] in self.tags else "known RFID spool ID"
         cands, not_added = [], ""
         if not code:
             cands = [c for c in self._candidates(iv, True, s) if c[1]["short_code"] != self.prints.emptied(s)]
-            code, how = self._pick_rfid(cands, iv, t)
+            code, how = self._set_in_3dfp(s, iv, cands, self._was_here(s)), "set in 3DFP"
+            if not code:
+                code, how = self._pick_rfid(cands, iv, t)
         off = self.creator.off_reason() if self.creator and not code and not cands else ""
         if off:
             not_added = "; not added to 3DFP automatically: " + off
@@ -1050,6 +1118,8 @@ class Engine:
             if new:
                 code = new
                 self.tags[iv["tag"]] = new   # the new spool already carries the tag
+                if iv.get("uuid"):
+                    self.tags[iv["uuid"]] = new
                 sp = self.spools.get(new)
                 self.notify(("[dry run] " if self.dry_run else "") + "3DFP sync: " + s["label"],
                             "New spool %s added to 3DFP: %s" % (new, describe(sp)))
@@ -1062,6 +1132,10 @@ class Engine:
         else:
             self._unidentified(s, iv, now, "RFID %s %s %s #%s, %s%%%s" % (
                 iv["tag"], iv["sub"] or iv["type"], iv["idx"], iv["color"], t.get("remain"), not_added), cands)
+
+    def _was_here(self, s):
+        """The spools that left this slot: 3DFP may still have them there."""
+        return {(s.get("departing") or {}).get("code"), self.prints.emptied(s), s.get("occupant")}
 
     def _pick_rfid(self, cands, iv, t):
         if len(cands) == 1:
@@ -1112,7 +1186,10 @@ class Engine:
         cands = []
         if not code:
             cands = [c for c in self._candidates(iv, False, s) if c[1]["short_code"] != gone]
-            if len(cands) == 1 or (len(cands) > 1 and cands[0][0] < 2 and cands[1][0] >= 5):
+            code, how = self._set_in_3dfp(s, iv, cands, self._was_here(s)), "set in 3DFP (%s)" % source
+            if code:
+                pass
+            elif len(cands) == 1 or (len(cands) > 1 and cands[0][0] < 2 and cands[1][0] >= 5):
                 code, how = cands[0][1]["short_code"], "best colour match, dE %.1f (%s)" % (cands[0][0], source)
         if code:
             self._assign(s, code, iv, how, now, learn_tag=False, confirmed=confirmed)
@@ -1124,7 +1201,12 @@ class Engine:
         if (d and same_settings(iv, d.get("values"))) or self.prints.emptied(s):
             self._resolve_hand(s, iv, now, "not set within %ds; settings unchanged" % self.cfg["confirm_seconds"])
             return
+        self.spools.refresh_if_stale(now, force=True)   # you may have set the spool in 3DFP instead of on the printer
         cands = self._candidates(iv, False, s)
+        code = self._set_in_3dfp(s, iv, cands, self._was_here(s))
+        if code:
+            self._assign(s, code, iv, "set in 3DFP", now, learn_tag=False)
+            return
         self._unidentified(s, iv, now, "%s %s #%s, never set on the printer" % (iv["type"], iv["idx"], iv["color"]),
                            cands)
 
@@ -1182,11 +1264,17 @@ class Engine:
                     describe(sp), s["label"], x["label"]), now, spool=code)
         ops = self._displace(s, code, now, describe(sp))
         op = {"short_code": code, "location": s["location"]}
-        if learn_tag and iv.get("tag") and self.tags.get(iv["tag"]) != code:
-            op["bambu_tag_id"] = iv["tag"]
-            if iv.get("uuid"):
-                op["bambu_spool_id"] = iv["uuid"]
+        if learn_tag and iv.get("tag"):
+            u = iv.get("uuid")
+            # its other side: 3DFP keeps the tag it has, because it stores one per spool
+            other_side = u and (self.tags.get(u) == code or self._uuid(sp) == u.upper())
+            if self.tags.get(iv["tag"]) != code and not other_side:
+                op["bambu_tag_id"] = iv["tag"]
+                if u:
+                    op["bambu_spool_id"] = u
             self.tags[iv["tag"]] = code
+            if u:
+                self.tags[u] = code
         if not self.spools.is_at(sp, s["location"]) or len(op) > 2:
             ops.append(op)
         s.update(state="OCCUPIED", occupant=code, confirmed=confirmed, values=iv, t_insert=None, t_done=None,
@@ -1872,8 +1960,8 @@ def build_plan(eng):
             rfid = bool(iv["tag"])
             cands = [c for c in eng._candidates(iv, rfid, s) if c[1]["short_code"] not in taken]
             pick, how = None, None
-            if rfid and iv["tag"] in eng.tags and eng.tags[iv["tag"]] not in taken:
-                pick, how = eng.tags[iv["tag"]], "known RFID tag"
+            if rfid and eng._known_rfid(iv) and eng._known_rfid(iv) not in taken:
+                pick, how = eng._known_rfid(iv), "known RFID tag"
             elif rfid:
                 pick, how = eng._pick_rfid(cands, iv, t)
             elif len(cands) == 1 or (len(cands) > 1 and cands[0][0] < 2 and cands[1][0] >= 5):
@@ -2161,7 +2249,7 @@ def cmd_status(args):
     items = load_reviews(os.path.join(DATA, "review.jsonl"))
     outbox = load_json(os.path.join(DATA, "outbox.json"), [])
     print("\nOpen review items: %d   Updates waiting to be sent: %d   Known RFID tags: %d"
-          % (sum(1 for i in items if i.get("open")), len(outbox), len(st.get("tags", {}))))
+          % (sum(1 for i in items if i.get("open")), len(outbox), sum(1 for k in st.get("tags", {}) if len(k) <= 16)))
 
 
 def cmd_assign(args):

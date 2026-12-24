@@ -198,6 +198,114 @@ class Swaps(Base):
         s.set_remain(0, 0, 21); s.wait(10)
         self.assertEqual(self.ops()[-1]["short_code"], "wj6ozYvgV")
 
+    def other_side(self, t):
+        return dict(t, tag_uid="CCCC333300000100")
+
+    def test_rfid_move_read_from_the_other_side(self):
+        """2026-12-24 01:35: a PETG spool moved from the P2S to the H2C, loaded the other way round, went to To Review."""
+        s = self.sim
+        blue = tray(1, 3)
+        s.pull(1, 3); s.feed(5)
+        s.insert(2, 2); s.feed(25)
+        s.read_done(2, 2, self.other_side(blue)); s.feed(19)
+        self.assertEqual(self.ops()[-1]["short_code"], "BHJAuJHhA")
+        self.assertEqual(self.ops()[-1]["location"], "Printer: H2C, AMS: C-3")
+        s.wait(400)
+        self.assertEqual(len(self.ops()), 2, "the move cancels B-4's departure")
+        self.assertNotIn("unknown_spool", self.kinds())
+
+    def test_rfid_known_by_the_spool_id_in_3dfp(self):
+        """The spool sat on a shelf: only 3DFP's record of its spool ID links the other tag to it."""
+        s = self.sim
+        red = dict(tray(0, 0), tag_uid="AAAA111100000100", tray_uuid="AB" * 16, remain=50)
+        self.spools.by_code["wj6ozYvgV"]["spool_properties"] = {"bambu_tray_uuid": "ab" * 16, "bambu_tag_uid": "9999"}
+        s.pull(0, 0); s.feed(5)
+        s.insert(0, 0); s.feed(20)
+        s.read_done(0, 0, red); s.feed(19)
+        self.assertEqual(self.ops()[-1], {"short_code": "wj6ozYvgV", "location": "Printer: H2C, AMS: A-1"},
+                         "3DFP keeps the tag it has")
+        self.assertEqual(self.eng.tags["AAAA111100000100"], "wj6ozYvgV")
+
+    def test_rfid_other_side_in_place_is_no_swap(self):
+        s = self.sim
+        self.eng.slots["H2C|ams|1|3"]["confirmed"] = True
+        s.read_done(1, 3, self.other_side(tray(1, 3))); s.wait(400)
+        self.assertEqual((self.ops(), self.kinds()), ([], []))
+        self.assertEqual(self.eng.tags.get("CCCC333300000100"), "BHJAuJHhA")
+
+    def test_spool_with_another_id_is_no_candidate(self):
+        iv = sync.ident(dict(tray(0, 0), tray_uuid="AB" * 16))
+        codes = lambda: {c[1]["short_code"] for c in self.eng._candidates(iv, True, self.eng.slots["H2C|ams|0|0"])}
+        self.assertIn("wj6ozYvgV", codes())
+        self.spools.by_code["wj6ozYvgV"]["spool_properties"] = {"bambu_tray_uuid": "CD" * 16}
+        self.assertNotIn("wj6ozYvgV", codes())
+
+    def unidentified_white(self):
+        s = self.sim
+        s.pull(0, 0); s.feed(5)
+        s.insert(0, 0); s.feed(20)
+        s.read_done(0, 0, dict(tray(0, 0), tag_uid="BBBB222200000100", tray_uuid="CD" * 16, tray_color="FFFFFFFF", remain=28))
+        s.feed(19)
+        self.assertIsNone(self.eng.slots["H2C|ams|0|0"]["occupant"])
+        return self.eng.reviews_out[-1]["candidates"]
+
+    def refresh_stub(self, change=None):
+        calls = []
+        def refresh(now, force=False, low_ok=False):
+            if not force:
+                return False
+            calls.append(now)
+            if change:
+                change()
+            self.spools.last_refresh = now
+            return True
+        self.spools.refresh_if_stale = refresh
+        return calls
+
+    def test_spool_set_in_3dfp_answers_the_question(self):
+        code = self.unidentified_white()[0]
+        calls = self.refresh_stub(lambda: self.spools.by_code[code].update(location="Printer: H2C, AMS: A-1"))
+        n = len(self.ops())
+        self.sim.wait(700, step=10)
+        self.assertEqual(self.eng.slots["H2C|ams|0|0"]["occupant"], code)
+        self.assertEqual(self.ops()[n:], [{"short_code": code, "location": "Printer: H2C, AMS: A-1",
+                                           "bambu_tag_id": "BBBB222200000100", "bambu_spool_id": "CD" * 16}])
+        items = sync.load_reviews(self.eng.review_path)
+        self.assertEqual([i["id"] for i in items if i["kind"] == "unknown_spool" and i["open"]], [])
+        self.assertEqual(len(calls), 1)
+
+    def test_wrong_spool_set_in_3dfp_is_not_taken(self):
+        self.unidentified_white()
+        self.refresh_stub(lambda: self.spools.by_code["wj6ozYvgV"].update(location="Printer: H2C, AMS: A-1"))   # red
+        n = len(self.ops())
+        self.sim.wait(700, step=10)
+        self.assertIsNone(self.eng.slots["H2C|ams|0|0"]["occupant"])
+        self.assertEqual(self.ops()[n:], [])
+
+    def test_rechecks_are_few(self):
+        for s in self.eng.slots.values():   # only the slot under test is unknown
+            if s["state"] == "OCCUPIED" and not s["occupant"]:
+                s["values"] = None
+        self.unidentified_white()
+        calls = self.refresh_stub()
+        for _ in range(3 * 24 * 12):   # three days, no answer
+            self.sim.t += 300
+            self.eng.check_unknown(self.sim.t)
+        self.assertEqual(len(calls), len(sync.DEFAULTS["recheck_minutes"]))
+
+    def test_untagged_spool_set_in_3dfp_while_waiting(self):
+        """2026-12-24 C-3: an untagged spool never set on the printer; setting it in 3DFP is enough."""
+        s = self.sim
+        s.pull(0, 3); s.feed(5); s.wait(320, step=10)     # the old spool has gone to To Review
+        s.insert(0, 3); s.feed(25)
+        s.read_done(0, 3, dict(tray(0, 3), tray_info_idx="GFA01", tray_type="PLA", tray_color="AE835BFF")); s.feed(20)
+        self.refresh_stub(lambda: self.spools.by_code["c2c9h5NLA"].update(location="Printer: H2C, AMS: A-4"))
+        n = len(self.ops())
+        s.wait(700, step=10)
+        self.assertEqual(self.eng.slots["H2C|ams|0|3"]["occupant"], "c2c9h5NLA")
+        self.assertEqual(self.ops()[n:], [], "3DFP has it there already")
+        self.assertNotIn("unknown_spool", self.kinds())
+
     def test_unload_without_replacement_after_grace(self):
         s = self.sim
         s.pull(129, 0); s.feed(5)
