@@ -306,6 +306,52 @@ class Swaps(Base):
         self.assertEqual(self.ops()[n:], [], "3DFP has it there already")
         self.assertNotIn("unknown_spool", self.kinds())
 
+    def test_spool_set_in_3dfp_when_the_printer_has_no_filament_set(self):
+        """2026-12-25 13:01 P2S A-3: the spool set in 3DFP was moved to To Review, because the printer reported no settings."""
+        s, loc = self.sim, "Printer: H2C, AMS: A-4"
+        blank = dict(tray(0, 3), tray_info_idx="", tray_type="", tray_color="", tray_sub_brands="")
+        s.pull(0, 3); s.feed(5); s.wait(320, step=10)
+        s.insert(0, 3); s.feed(25)
+        s.read_done(0, 3, blank); s.feed(20)
+        self.spools.by_code["c2c9h5NLA"].update(location=loc)
+        n, k = len(self.ops()), len(self.kinds())
+        s.wait(700, step=10)
+        slot = self.eng.slots["H2C|ams|0|3"]
+        self.assertEqual((slot["occupant"], self.ops()[n:], self.kinds()[k:]), ("c2c9h5NLA", [], []))
+        # then you set the filament on the printer, in a colour that's only roughly the spool's
+        s.feed(30, msg={"print": {"command": "ams_filament_setting", "ams_id": 0, "slot_id": 3, "tray_id": 3,
+                                  "tray_info_idx": "GFA00", "tray_type": "PLA", "tray_color": "FF6A13FF", "result": "success"}})
+        s.read_done(0, 3, dict(blank, tray_info_idx="GFA00", tray_type="PLA", tray_color="FF6A13FF")); s.wait(60)
+        self.assertEqual((slot["occupant"], self.ops()[n:], self.kinds()[k:]), ("c2c9h5NLA", [], []))
+
+    def test_spool_set_in_3dfp_beats_restored_settings(self):
+        """2026-12-24 15:17 H2C C-3: the printer still had the last spool's settings."""
+        s = self.sim
+        s.pull(0, 3); s.feed(5); s.wait(320, step=10)
+        s.insert(0, 3); s.feed(25)
+        s.read_done(0, 3, tray(0, 3)); s.feed(20)                 # red PETG restored; the spool is brown PLA
+        self.spools.by_code["c2c9h5NLA"].update(location="Printer: H2C, AMS: A-4")
+        n = len(self.ops())
+        s.wait(700, step=10)
+        self.assertEqual((self.eng.slots["H2C|ams|0|3"]["occupant"], self.ops()[n:]), ("c2c9h5NLA", []))
+
+    def test_live_slots_for_the_plugin(self):
+        s, seen = self.sim, []
+        real, sync.write_plugin_marker = sync.write_plugin_marker, lambda cfg, now, live=None: seen.append(live)
+        try:
+            feed = sync.PluginFeed({}, self.eng, 0)
+            feed.tick(s.t); feed.tick(s.t + 5)
+            self.assertEqual(len(seen), 1, "nothing changed")
+            s.pull(0, 0); s.feed(5); feed.tick(s.t)
+            s.insert(0, 0); s.feed(5); feed.tick(s.t)
+            feed.tick(s.t + 200)
+        finally:
+            sync.write_plugin_marker = real
+        a1 = [x["H2C"]["slots"]["AMS: A-1"] for x in seen]
+        self.assertEqual([x["state"] for x in a1], ["loaded", "empty", "reading", "reading"])
+        self.assertEqual((a1[0]["code"], a1[1]["type"], a1[1]["color"]), ("8xNofxbRT", "PLA", "#C12E1F"))
+        self.assertEqual(seen[-1]["H2C"]["seen"], int(s.t))
+
     def test_unload_without_replacement_after_grace(self):
         s = self.sim
         s.pull(129, 0); s.feed(5)

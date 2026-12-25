@@ -119,6 +119,9 @@ non-zero `tag_uid` and `tray_uuid`). The fill level `remain` arrives about 20 s 
      The slot location stays empty in 3DFP until you answer, or until you put a matching spool there in 3DFP yourself. To see
      that, the spool list is refreshed 10 and 30 minutes, 1, 2, 4, 8 and 24 hours after the previous check (`recheck_minutes`), one
      request each for all open slots together, and at any other refresh. The question is then closed.
+   A spool without a tag that you put in the slot in 3DFP yourself always counts, when it's the only one there and wasn't the last
+   one in that slot (2026-12-25): the printer then often has no filament set, or still has the previous spool's, so there's nothing
+   to compare. When you later set the filament on the printer, a rough match is enough to keep it.
 3. Once identified, the service writes `bambu_tag_id` and `bambu_spool_id` to the spool in 3DFP and adds the tag to the local map.
    After that, the tag is matched exactly. (The 3DFP spool list doesn't return tag IDs, so the local map is
    the working copy and 3DFP keeps the long-term record.)

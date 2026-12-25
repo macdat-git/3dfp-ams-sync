@@ -63,6 +63,17 @@ with locations kept current, the plugin links each filament slot to the right sp
    ```
    A lock file stops a second copy from running. After changing settings, restart the task.
 
+## Updating
+
+The OrcaSlicer plugin doesn't update this service. The plugin's changelog says when a new version of it is needed. In this folder:
+```powershell
+Stop-ScheduledTask -TaskName "3DFP AMS Sync"
+git pull
+Start-ScheduledTask -TaskName "3DFP AMS Sync"
+```
+Without git, download the ZIP from GitHub again and replace the files between stopping and starting the task. Your settings, printers and
+spool data are in `%APPDATA%\3dfp-ams-sync` and stay as they are.
+
 ## Everyday use
 
 ```powershell
@@ -77,7 +88,8 @@ python -I sync.py mode live|dry_run              # then restart the task
 ```
 
 Instead of answering "Which spool is this?" here, you can put the spool in that AMS location in 3DFP. The service notices within about
-10 minutes at first, later less often, and remembers its RFID tag. The spool has to match the filament the printer reports.
+10 minutes at first, later less often, and remembers its RFID tag. A spool with a tag has to match the filament the printer reports.
+For one without a tag, your choice in 3DFP counts, also when the printer has no filament set for that slot or still has the last one's.
 
 Review items also show as Windows notifications. A pulled spool waits 5 minutes before it goes to the holding location, so moving
 a spool to another slot or reseating it changes nothing.
@@ -88,7 +100,8 @@ in the slot. A notification names the new spool. If the catalog match isn't cert
 left, you get the usual "Which spool is this?" review item instead, with the reason. To turn this off, untick **Add new RFID spools
 to 3DFP** in the OrcaSlicer plugin's Settings (from plugin 1.1.2; it's shown while this service runs) or set
 `"sync": {"auto_create": false}` in `printers.json`. The service leaves `ams_sync.json` in the plugin's data folder so the plugin
-knows to show that setting.
+knows to show that setting, and keeps in it which AMS positions are loaded, empty or unidentified: plugin 1.3.4 and newer show an
+empty position as *Empty*.
 
 **A spool that runs out during a print:** the OrcaSlicer plugin (1.3.0 or newer) deducts a whole print when it's sent, from the spools
 loaded then. When a spool runs out and you put in another, or AMS auto-refill switches to a backup, the service works out from the

@@ -134,14 +134,48 @@ def plugin_add_spools():
     return bool(load_json(match.plugin_settings_path(), {}).get("ams_add_spools", True))
 
 
-def write_plugin_marker(cfg, now):
+def live_slots(eng):
+    """What the printers report per AMS position, for the plugin: 3DFP can't tell an empty position from a spool it doesn't
+    know. {"H2C": {"seen": time of the last message, "slots": {"AMS: A-1": {"state", "code", "type", "color"}}}}; state:
+    loaded, unknown (a spool that isn't identified), reading, or empty (type and color are the last spool's)."""
+    out = {}
+    for key, s in eng.slots.items():
+        pv = eng.printers.get(key.split("|")[0])
+        if not pv or not pv.ready or ", " not in s["location"]:
+            continue
+        if key.split("|")[1] == "ams" and int(key.split("|")[2]) not in pv.units:
+            continue   # an AMS that isn't connected to this printer any more
+        v = s.get("values") or {}
+        state = {"EMPTY": "empty", "OCCUPIED": "loaded" if s.get("occupant") else "unknown"}.get(s["state"], "reading")
+        out.setdefault(pv.name, {"seen": int(pv.seen), "slots": {}})["slots"][s["location"].split(", ", 1)[1]] = {
+            "state": state, "code": s.get("occupant"), "type": v.get("type") or "",
+            "color": "#" + v["color"] if v.get("color") else ""}
+    return out
+
+
+class PluginFeed:
+    """Keeps live_slots in the plugin's folder: written at every change, and every 2 minutes so the plugin sees it's current."""
+    EVERY = 120
+
+    def __init__(self, cfg, eng, now):
+        self.cfg, self.eng, self.started, self.last, self.at = cfg, eng, now, None, 0
+
+    def tick(self, now):
+        live = live_slots(self.eng)
+        slots = {p: v["slots"] for p, v in live.items()}
+        if slots != self.last or now - self.at >= self.EVERY:
+            self.last, self.at = slots, now
+            write_plugin_marker(self.cfg, self.started, live)
+
+
+def write_plugin_marker(cfg, now, live=None):
     folder = os.path.dirname(match.plugin_settings_path())
     if not os.path.isdir(folder):
         return
     try:
         save_json(os.path.join(folder, PLUGIN_MARKER), {
             "service": "3DFP AMS Sync", "mode": cfg.get("mode"), "auto_create": bool(cfg.get("auto_create", True)),
-            "started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now))})
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), "printers": live or {}})
     except OSError as e:
         log.warning("couldn't write %s for the Orca plugin: %s", PLUGIN_MARKER, e)
 
@@ -613,7 +647,7 @@ class Notifier:
 # =============================================================================== engine
 class PrinterView:
     def __init__(self, name):
-        self.name, self.ready = name, False
+        self.name, self.ready, self.seen = name, False, 0
         self.bits = {"tray_exist_bits": 0, "tray_read_done_bits": 0, "tray_reading_bits": 0}
         self.units, self.trays, self.ext = {}, {}, {}
 
@@ -703,18 +737,22 @@ class Engine:
             if i.get("open") and i["kind"] == "unknown_spool" and i.get("slot") == s["label"]:
                 self.close_review(i["id"], how, now)
 
-    def _set_in_3dfp(self, s, iv, cands, exclude=()):
-        """The spool you put in this slot in 3DFP yourself: the only one there, and it matches what the printer reports."""
-        there = [q["short_code"] for q in self.spools.at(s["location"])]
-        if len(there) != 1 or there[0] in exclude or there[0] not in {c[1]["short_code"] for c in cands}:
+    def _set_in_3dfp(self, s, iv, cands, exclude=(), never_set=False):
+        """The spool you put in this slot in 3DFP yourself: the only one there. A tagged spool has to match what the printer
+        reports, one set by hand its material. never_set: the printer only restored old settings, or has none, so there's
+        nothing to match (2026-12-25: a spool set in 3DFP went to To Review because the printer had no filament set)."""
+        there = self.spools.at(s["location"])
+        if len(there) != 1 or there[0]["short_code"] in exclude:
             return None
-        return there[0]
+        code, mat = there[0]["short_code"], (there[0].get("material") or "").upper()
+        if iv.get("tag"):
+            return code if code in {c[1]["short_code"] for c in cands} else None
+        return code if never_set or not iv.get("type") or not mat or mat.startswith(iv["type"]) else None
 
     def check_unknown(self, now):
         """Slots whose spool wasn't identified: take the one you set there in 3DFP since. The list is refreshed for that at
         growing intervals (recheck_minutes), because every refresh is an API request."""
-        unknown = [s for s in self.slots.values() if s["state"] == "OCCUPIED" and not s.get("occupant") and s.get("values")
-                   and (s["values"].get("type") or s["values"].get("tag"))]
+        unknown = [s for s in self.slots.values() if s["state"] == "OCCUPIED" and not s.get("occupant") and s.get("values")]
         labels = {s["label"] for s in unknown}
         self._rechecks = {k: v for k, v in self._rechecks.items() if k in labels}
         steps, due = self.cfg.get("recheck_minutes") or [], False
@@ -730,7 +768,8 @@ class Engine:
         self._looked_at = self.spools.last_refresh
         for s in unknown:
             iv = s["values"]
-            code = self._set_in_3dfp(s, iv, self._candidates(iv, bool(iv.get("tag")), s))
+            cands = self._candidates(iv, True, s) if iv.get("tag") else []
+            code = self._set_in_3dfp(s, iv, cands, never_set=True)
             if code:
                 self._assign(s, code, iv, "set in 3DFP", now, learn_tag=True)
                 self._close_question(s, "set in 3DFP: %s" % code, now)
@@ -818,6 +857,7 @@ class Engine:
         if not isinstance(pr, dict):
             return
         pv = self.printers.setdefault(printer, PrinterView(printer))
+        pv.seen = now
         if pr.get("command") == "ams_filament_setting" and str(pr.get("result", "success")).lower() == "success":
             if pv.ready:
                 self._on_setting(pv, pr, now)
@@ -1157,7 +1197,10 @@ class Engine:
     def _resolve_hand(self, s, iv, now, source):
         self.spools.refresh_if_stale(now, force=bool(self.prints.emptied(s)))   # its replacement may be new in 3DFP
         occ = self.spools.get(s.get("occupant")) if s["state"] == "OCCUPIED" and s.get("occupant") else None
-        if occ and self._fits(iv, occ, self.cfg["hand_max_dE"]):
+        if occ and (self._fits(iv, occ, self.cfg["hand_max_dE"]) or (
+                # set in 3DFP while the printer had other settings or none: these are the first real ones, so a rough match will do
+                not self._fits(s.get("values") or ident({}), occ, self.cfg["hand_max_dE"]) and iv["type"]
+                and (occ.get("material") or "").upper().startswith(iv["type"]))):
             # settings corrected on the printer for the spool already there (no pull): keep it
             s.update(values=iv, confirmed=True)
             self.dirty = True
@@ -1198,15 +1241,15 @@ class Engine:
 
     def _await_timeout(self, s, iv, now):
         d = s.get("departing")
-        if (d and same_settings(iv, d.get("values"))) or self.prints.emptied(s):
-            self._resolve_hand(s, iv, now, "not set within %ds; settings unchanged" % self.cfg["confirm_seconds"])
-            return
         self.spools.refresh_if_stale(now, force=True)   # you may have set the spool in 3DFP instead of on the printer
-        cands = self._candidates(iv, False, s)
-        code = self._set_in_3dfp(s, iv, cands, self._was_here(s))
+        code = self._set_in_3dfp(s, iv, [], self._was_here(s), never_set=True)
         if code:
             self._assign(s, code, iv, "set in 3DFP", now, learn_tag=False)
             return
+        if (d and same_settings(iv, d.get("values"))) or self.prints.emptied(s):
+            self._resolve_hand(s, iv, now, "not set within %ds; settings unchanged" % self.cfg["confirm_seconds"])
+            return
+        cands = self._candidates(iv, False, s)
         self._unidentified(s, iv, now, "%s %s #%s, never set on the printer" % (iv["type"], iv["idx"], iv["color"]),
                            cands)
 
@@ -1861,6 +1904,7 @@ def cmd_run(args):
     if cfg.get("auto_create", True):
         eng.creator = SpoolCreator(api, spools, cfg, DATA, dry_run=not live)
         eng.creator.enabled = plugin_add_spools
+    feed = PluginFeed(cfg, eng, time.time())
     write_plugin_marker(cfg, time.time())
     folder = os.path.dirname(match.plugin_settings_path())
     if cfg.get("split_prints", True) and os.path.isdir(folder):
@@ -1884,6 +1928,7 @@ def cmd_run(args):
                 pass
             eng.tick(time.time())
             reach.tick(time.time())
+            feed.tick(time.time())
     except KeyboardInterrupt:
         log.info("stopping")
     finally:
