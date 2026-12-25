@@ -91,6 +91,21 @@ Instead of answering "Which spool is this?" here, you can put the spool in that 
 10 minutes at first, later less often, and remembers its RFID tag. A spool with a tag has to match the filament the printer reports.
 For one without a tag, your choice in 3DFP counts, also when the printer has no filament set for that slot or still has the last one's.
 
+**Set the filament on the printer too (optional):** a spool without a tag has no colour on the printer until you set it on the screen, and
+OrcaSlicer takes its slot colours from there. With `"set_filament": true` on a printer in `printers.json` (next to its `access_code`),
+the service sets the material and colour of a slot itself when you put an untagged spool in it in 3DFP.
+- **Required:** LAN Only Mode and [Developer Mode](https://wiki.bambulab.com/en/knowledge-sharing/enable-developer-mode), both on, on that
+  printer. Otherwise it refuses. Everything else this service does works without them.
+- **What you give up:** the printer is off Bambu Cloud, so Bambu Handy and cloud printing don't work for it. Any device on your network that
+  has the access code can control the printer.
+- **Want to keep the cloud and Handy?** Then leave both modes and this option off, and set the filament on the printer's screen.
+  [Persano's Bamboo Network Plugin](https://github.com/persano/bamboo-network-plugin) (unofficial) is an option for OrcaSlicer in that case:
+  according to its documentation it can print through Bambu Cloud without Developer Mode. It can't reconnect a printer in LAN Only Mode to
+  the cloud or Handy.
+- It uses Bambu's generic filament for the material (*Generic PETG*), never touches a slot with an RFID spool, and waits until no print is
+  running. Support filament, glass fibre and multi-colour spools you still set on the screen.
+- Restart the task after changing it.
+
 Review items also show as Windows notifications. A pulled spool waits 5 minutes before it goes to the holding location, so moving
 a spool to another slot or reseating it changes nothing.
 

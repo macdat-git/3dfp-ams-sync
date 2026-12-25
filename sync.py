@@ -2,7 +2,8 @@
 
 Mode "dry_run" (the default for a new setup) only logs the 3DFP updates the service decides on, to dryrun.jsonl,
 and applies them to its local copy of the spool list. Mode "live" sends them. The printers are only read (plus the
-standard "pushall" status request). See DESIGN.md for the rules.
+standard "pushall" status request), except one with "set_filament": true in printers.json: there it sets the filament of a slot
+whose spool you chose in 3DFP. See DESIGN.md for the rules.
 
   python sync.py run                 watch both printers; log what would be sent (Ctrl+C to stop)
   python sync.py status              slots, pending departures, open review items, quota
@@ -17,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -645,9 +647,33 @@ class Notifier:
 
 
 # =============================================================================== engine
+# Bambu Studio's generic filaments: material -> filament code, lowest and highest nozzle temperature
+GENERIC = {"PLA": ("GFL99", 190, 240), "PLA-CF": ("GFL98", 190, 240), "PETG": ("GFG99", 220, 270),
+           "PETG-CF": ("GFG98", 240, 270), "ABS": ("GFB99", 240, 280), "ASA": ("GFB98", 240, 280), "TPU": ("GFU99", 200, 250),
+           "PC": ("GFC99", 260, 290), "PA": ("GFN99", 240, 280), "PA-CF": ("GFN98", 260, 300), "PVA": ("GFS99", 190, 240)}
+IDLE = ("IDLE", "FINISH", "FAILED")   # gcode_state when nothing is printing
+
+
+def filament_setting(sp, ams_id, slot_id):
+    """The printer's own command for "this slot holds that filament", for a 3DFP spool; None when its material or colour can't
+    be told for certain (support filament, a fibre other than CF, no colour)."""
+    mat, kind = (sp.get("material") or "").upper().strip(), (sp.get("material_type") or "").upper()
+    if re.search(r"SUPPORT|\bGF\b|GLASS|ARAMID|\bAF\b", kind):
+        return None
+    if re.search(r"\bCF\b|CARBON", kind) and not mat.endswith("-CF"):
+        mat += "-CF"
+    m = re.match(r"\s*#([0-9A-Fa-f]{6})\s*$", sp.get("rgb") or "")
+    if mat not in GENERIC or not m:
+        return None
+    idx, low, high = GENERIC[mat]
+    return {"command": "ams_filament_setting", "ams_id": ams_id, "slot_id": slot_id, "tray_id": slot_id, "tray_info_idx": idx,
+            "setting_id": "", "tray_type": mat, "tray_color": m.group(1).upper() + "FF", "nozzle_temp_min": low,
+            "nozzle_temp_max": high}
+
+
 class PrinterView:
     def __init__(self, name):
-        self.name, self.ready, self.seen = name, False, 0
+        self.name, self.ready, self.seen, self.job = name, False, 0, ""
         self.bits = {"tray_exist_bits": 0, "tray_read_done_bits": 0, "tray_reading_bits": 0}
         self.units, self.trays, self.ext = {}, {}, {}
 
@@ -670,6 +696,8 @@ class Engine:
         self.review_seq = max(st.get("review_seq", 0), max((i["id"] for i in load_reviews(self.review_path)), default=0))
         self.inbox_offset = st.get("inbox_offset", 0)
         self.printers = {}
+        self.setters = {}        # printer name -> function that sends it a command (`run` fills it, for "set_filament" printers)
+        self.asked = {}          # printer name -> the slot whose filament was just set there, until the printer answers
         self.reconcile = []
         self.dirty = False
         self.reviews_out = None  # list to collect review items (replay/tests)
@@ -749,6 +777,34 @@ class Engine:
             return code if code in {c[1]["short_code"] for c in cands} else None
         return code if never_set or not iv.get("type") or not mat or mat.startswith(iv["type"]) else None
 
+    def set_filaments(self):
+        """A spool without a tag that you put in a slot in 3DFP: set its material and colour on the printer too, once nothing is
+        printing. OrcaSlicer takes a slot's colour from there, and picks the AMS slot by it. Only for the printers in setters."""
+        for key, s in self.slots.items():
+            code = s.get("to_set")
+            if not code:
+                continue
+            printer, _kind, *ids = key.split("|")
+            pv, iv, sp = self.printers.get(printer), s.get("values") or ident({}), self.spools.get(code)
+            if s["state"] != "OCCUPIED" or s.get("occupant") != code or printer not in self.setters or iv.get("tag") or not sp:
+                s["to_set"] = None
+            elif pv and pv.ready and pv.job in IDLE:
+                s["to_set"] = None
+                msg = filament_setting(sp, int(ids[0]), int(ids[1]))
+                if iv.get("type") and self._fits(iv, sp, self.cfg["hand_max_dE"]):
+                    continue
+                if not msg:
+                    log.info("%s: %s can't be set on the printer from here; set it on its screen", s["label"], describe(sp))
+                    continue
+                log.info("%s: setting %s #%s on the printer", s["label"], msg["tray_type"], msg["tray_color"][:6])
+                self.asked[printer] = key
+                self.setters[printer](msg)
+                self.dirty = True
+
+    def _from_3dfp(self, s, code):
+        if s["kind"] == "ams" and s["label"].split(" AMS ")[0] in self.setters:
+            s["to_set"] = code
+
     def check_unknown(self, now):
         """Slots whose spool wasn't identified: take the one you set there in 3DFP since. The list is refreshed for that at
         growing intervals (recheck_minutes), because every refresh is an API request."""
@@ -772,6 +828,7 @@ class Engine:
             code = self._set_in_3dfp(s, iv, cands, never_set=True)
             if code:
                 self._assign(s, code, iv, "set in 3DFP", now, learn_tag=True)
+                self._from_3dfp(s, code)
                 self._close_question(s, "set in 3DFP: %s" % code, now)
 
     def _answer(self, item, value, now):
@@ -858,7 +915,16 @@ class Engine:
             return
         pv = self.printers.setdefault(printer, PrinterView(printer))
         pv.seen = now
+        if pr.get("gcode_state"):
+            pv.job = str(pr["gcode_state"]).upper()
+        if pr.get("command") == "ams_filament_setting" and str(pr.get("result", "success")).lower() != "success":
+            if printer in self.setters and self.asked.pop(printer, None):
+                del self.setters[printer]   # not again until the next start
+                self.review("not_set", None, "%s refused to set a slot's filament (%s). Turn on Developer Mode on the printer and "
+                            "restart this service, or set the slot on its screen." % (printer, pr.get("reason")), now)
+            return
         if pr.get("command") == "ams_filament_setting" and str(pr.get("result", "success")).lower() == "success":
+            self.asked.pop(printer, None)
             if pv.ready:
                 self._on_setting(pv, pr, now)
             return
@@ -907,6 +973,7 @@ class Engine:
             self._settled_at = self.spools.last_refresh
             self.close_settled(now)
         self.check_unknown(now)
+        self.set_filaments()
         self.save()
 
     # ---------------------------------------------------------------- first status / first run
@@ -1245,6 +1312,7 @@ class Engine:
         code = self._set_in_3dfp(s, iv, [], self._was_here(s), never_set=True)
         if code:
             self._assign(s, code, iv, "set in 3DFP", now, learn_tag=False)
+            self._from_3dfp(s, code)
             return
         if (d and same_settings(iv, d.get("values"))) or self.prints.emptied(s):
             self._resolve_hand(s, iv, now, "not set within %ds; settings unchanged" % self.cfg["confirm_seconds"])
@@ -1832,7 +1900,7 @@ class Reach:
                 self.open[n] = self.eng.review_seq
 
 
-def printer_thread(p, q, stop):
+def printer_thread(p, q, stop, out=None):
     name, backoff = p.get("name") or p.get("serial"), 5
     while not stop.is_set():
         try:
@@ -1846,6 +1914,8 @@ def printer_thread(p, q, stop):
                     break
                 if msg is not None:
                     q.put((name, msg))
+                while out is not None and not out.empty():   # the printer reports every second, so this doesn't wait long
+                    m.publish("device/%s/request" % p["serial"], {"print": dict(out.get(), sequence_id="2")})
             m.close()
         except Exception as e:
             log.warning("%s: connection problem (%s); retrying in %ds", name, e, backoff)
@@ -1914,7 +1984,10 @@ def cmd_run(args):
     reach = Reach(eng, cfg, DATA, [p.get("name") or p.get("serial") for p in printers], time.time())
     q, stop = queue.Queue(), threading.Event()
     for p in printers:
-        threading.Thread(target=printer_thread, args=(p, q, stop), daemon=True).start()
+        out = queue.Queue()
+        if live and p.get("set_filament"):
+            eng.setters[p.get("name") or p.get("serial")] = out.put
+        threading.Thread(target=printer_thread, args=(p, q, stop, out), daemon=True).start()
     try:
         while True:
             try:

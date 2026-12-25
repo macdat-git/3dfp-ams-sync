@@ -22,7 +22,9 @@ the 3DFP API reference. `probe.py` and `match.py` in this folder are the read-on
   is replaced during a print (§5.6).
   RFID fill levels are used only to choose between identical spools (optional later: see §9).
 - Choosing a shelf for spools that come out. That's your call during review.
-- Controlling the printers. The service only reads, plus the standard `pushall` status request.
+- Controlling the printers. The service only reads, plus the standard `pushall` status request. One exception, off by default
+  (2026-12-25): with `"set_filament": true` on a printer, it sets the material and colour of a slot whose untagged spool you chose
+  in 3DFP. It needs Developer Mode; in cloud mode the P2S answers "mqtt message verify failed" (84033543).
 
 ## 2. Architecture
 

@@ -335,6 +335,62 @@ class Swaps(Base):
         s.wait(700, step=10)
         self.assertEqual((self.eng.slots["H2C|ams|0|3"]["occupant"], self.ops()[n:]), ("c2c9h5NLA", []))
 
+    def chosen_in_3dfp(self, state="FINISH", **spool):
+        """An untagged spool in A-4 with nothing set on the printer; you put it there in 3DFP. -> the commands sent"""
+        s, out = self.sim, []
+        self.eng.setters["H2C"] = out.append
+        s.m["print"]["gcode_state"] = state
+        s.pull(0, 3); s.feed(5); s.wait(320, step=10)
+        s.insert(0, 3); s.feed(25)
+        s.read_done(0, 3, dict(tray(0, 3), tray_info_idx="", tray_type="", tray_color="", tray_sub_brands="")); s.feed(20)
+        self.spools.by_code["c2c9h5NLA"].update(location="Printer: H2C, AMS: A-4", **spool)
+        s.wait(700, step=10)
+        self.assertEqual(self.eng.slots["H2C|ams|0|3"]["occupant"], "c2c9h5NLA")
+        return out
+
+    def test_sets_the_filament_on_the_printer(self):
+        out = self.chosen_in_3dfp(material="PETG", material_type="High Speed Matte", rgb="#456df1")
+        self.assertEqual(len(out), 1, "sent once")
+        self.assertEqual([out[0][k] for k in ("command", "ams_id", "slot_id", "tray_info_idx", "tray_type", "tray_color",
+                                              "nozzle_temp_min", "nozzle_temp_max")],
+                         ["ams_filament_setting", 0, 3, "GFG99", "PETG", "456DF1FF", 220, 270])
+        n = len(self.ops())
+        self.sim.feed(5, msg={"print": dict(out[0], result="success")})
+        self.sim.read_done(0, 3, dict(tray(0, 3), tray_info_idx="GFG99", tray_type="PETG", tray_color="456DF1FF")); self.sim.wait(60)
+        self.assertEqual((self.eng.slots["H2C|ams|0|3"]["occupant"], self.ops()[n:], len(out)), ("c2c9h5NLA", [], 1))
+
+    def test_filament_is_set_after_the_print(self):
+        out = self.chosen_in_3dfp(state="RUNNING")
+        self.assertEqual(out, [])
+        self.sim.m["print"]["gcode_state"] = "FINISH"
+        self.sim.wait(20)
+        self.assertEqual([m["tray_type"] for m in out], ["PLA"])
+
+    def test_printer_refuses_the_filament(self):
+        out = self.chosen_in_3dfp()
+        k = len(self.kinds())
+        for _ in range(2):
+            self.sim.feed(5, msg={"print": dict(out[0], result="failed", reason="mqtt message verify failed")})
+        self.assertEqual((self.kinds()[k:], self.eng.setters), (["not_set"], {}))
+
+    def test_filament_not_set_without_the_option(self):
+        self.chosen_in_3dfp()
+        self.eng.setters.clear()
+        self.assertFalse(sync.DEFAULTS.get("set_filament"))
+        slot = self.eng.slots["H2C|ams|0|3"]
+        slot["to_set"] = None
+        self.eng._from_3dfp(slot, "c2c9h5NLA")
+        self.assertIsNone(slot["to_set"])
+
+    def test_filament_setting(self):
+        def f(mat, kind="Basic", rgb="#010203"):
+            m = sync.filament_setting({"material": mat, "material_type": kind, "rgb": rgb}, 128, 0)
+            return m and (m["tray_info_idx"], m["tray_type"], m["ams_id"], m["tray_color"])
+        self.assertEqual(f("PETG", "CF"), ("GFG98", "PETG-CF", 128, "010203FF"))
+        self.assertEqual(f("TPU", "95A"), ("GFU99", "TPU", 128, "010203FF"))
+        self.assertEqual([f("PLA", "Support"), f("PA", "GF"), f("HIPS"), f("PLA", "Silk", "#111111,#222222"), f("PLA", rgb=None)],
+                         [None] * 5)
+
     def test_live_slots_for_the_plugin(self):
         s, seen = self.sim, []
         real, sync.write_plugin_marker = sync.write_plugin_marker, lambda cfg, now, live=None: seen.append(live)
