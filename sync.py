@@ -849,6 +849,8 @@ class Engine:
         """The spool you put in this slot in 3DFP yourself: the only one there. A tagged spool has to match what the printer
         reports, one set by hand its material. never_set: the printer only restored old settings, or has none, so there's
         nothing to match (2026-12-25: a spool set in 3DFP went to To Review because the printer had no filament set)."""
+        if self.spools.behind is not None:     # an old saved list doesn't say what you set since (2026-12-31, H2C C-3)
+            return None
         there = self.spools.at(s["location"])
         if len(there) != 1 or there[0]["short_code"] in exclude:
             return None

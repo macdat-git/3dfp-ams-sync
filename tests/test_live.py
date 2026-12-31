@@ -381,6 +381,12 @@ class OutOfRequests(LiveBase):
         q._month = (2026, 11)
         self.assertIsNone(q.remaining)
 
+    def test_the_saved_list_is_not_taken_for_what_you_set(self):
+        s = {"location": self.spools.get("8xNofxbRT")["location"]}
+        self.assertEqual(self.eng._set_in_3dfp(s, {}, [], never_set=True), "8xNofxbRT")
+        self.spools.behind = 1000.0
+        self.assertIsNone(self.eng._set_in_3dfp(s, {}, [], never_set=True))
+
     def wait(self, code="8xNofxbRT", at="Printer: H2C, AMS: C-2"):
         self.api.data[code]["location"] = at
         self.spools.by_code[code]["location"] = at
