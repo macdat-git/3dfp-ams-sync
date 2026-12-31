@@ -151,7 +151,7 @@ def live_slots(eng):
         state = {"EMPTY": "empty", "OCCUPIED": "loaded" if s.get("occupant") else "unknown"}.get(s["state"], "reading")
         out.setdefault(pv.name, {"seen": int(pv.seen), "slots": {}})["slots"][s["location"].split(", ", 1)[1]] = {
             "state": state, "code": s.get("occupant"), "type": v.get("type") or "",
-            "color": "#" + v["color"] if v.get("color") else ""}
+            "color": "#" + v["color"] if v.get("color") else "", "since": s.get("since") if s.get("occupant") else None}
     return out
 
 
@@ -1468,6 +1468,8 @@ class Engine:
                 self.tags[u] = code
         if not self.spools.is_at(sp, s["location"]) or len(op) > 2:
             ops.append(op)
+        if s.get("occupant") != code or s["state"] != "OCCUPIED":
+            s["since"] = int(now)      # for the plugin: is this newer than its spool list?
         s.update(state="OCCUPIED", occupant=code, confirmed=confirmed, values=iv, t_insert=None, t_done=None,
                  t_await=None, pending_setting=None)
         self.dirty = True
