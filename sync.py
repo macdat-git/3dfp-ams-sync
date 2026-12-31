@@ -183,7 +183,21 @@ def write_plugin_marker(cfg, now, live=None):
 
 
 # =============================================================================== 3DFP
-class Api:
+class Quota:
+    """The requests left this month as 3DFP last said; None when not known, or said in an earlier month (they start again on
+    the 1st, 00:00 UTC): without that, a service that stopped asking at 50 would never ask again."""
+    _left, _month = None, None
+
+    @property
+    def remaining(self):
+        return self._left if self._month == time.gmtime()[:2] else None
+
+    @remaining.setter
+    def remaining(self, n):
+        self._left, self._month = n, time.gmtime()[:2]
+
+
+class Api(Quota):
     def __init__(self):
         path = match.plugin_settings_path()
         self.key = (os.environ.get("THREEDFP_API_KEY") or load_json(path, {}).get("api_key") or "").strip()
@@ -197,11 +211,17 @@ class Api:
         url = match.API + path + ("?" + urllib.parse.urlencode(params) if params else "")
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.key, "Accept": "application/json",
                                                    "User-Agent": "3dfp-ams-sync/0.1"})
-        with urllib.request.urlopen(req, timeout=30, context=self.ctx) as r:
-            rem = r.headers.get("X-RateLimit-Remaining")
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self.ctx) as r:
+                rem = r.headers.get("X-RateLimit-Remaining")
+                if rem is not None:
+                    self.remaining = int(rem)
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            rem = (e.headers or {}).get("X-RateLimit-Remaining")
             if rem is not None:
                 self.remaining = int(rem)
-            return json.loads(r.read())
+            raise
 
     def patch(self, path, body):
         return self.send("PATCH", path, body)
@@ -242,6 +262,7 @@ class SpoolStore:
     def __init__(self, api=None, cache_path=None, cfg=None):
         self.api, self.cache_path, self.cfg = api, cache_path, cfg or DEFAULTS
         self.by_code, self.as_of, self.last_refresh = {}, None, 0
+        self.behind = None       # when to try again to read what changed in 3DFP since the saved list (None: up to date)
         self.codes_path = os.path.join(os.path.dirname(cache_path), "location_codes.json") if cache_path else None
         self.loc_codes = load_json(self.codes_path, {}) if self.codes_path else {}   # location name, lower case -> code
 
@@ -278,6 +299,27 @@ class SpoolStore:
         self._set(data.get("data") or [])
         self.as_of = data.get("as_of")
 
+    def start(self, now):
+        """The spool list for a new run. When 3DFP can't be read (no requests left, no network), the one saved last."""
+        try:
+            return self.load_full()
+        except (OSError, ValueError) as e:     # URLError and HTTPError are OSErrors
+            if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+                raise
+            if not self.cache_path or not load_json(self.cache_path, {}).get("as_of"):
+                raise
+            self.load_file(self.cache_path)
+            self.last_refresh, self.behind = now, now + self.CATCH_UP
+            log.warning("3DFP can't be read (%s): starting with the %d spools saved last; updates wait", e, len(self.by_code))
+
+    CATCH_UP = 1800
+
+    def catch_up(self, now):
+        """After a start without 3DFP: read the changes as soon as that works."""
+        if self.behind is not None and now >= self.behind:
+            self.behind = now + self.CATCH_UP
+            self.refresh_if_stale(now, force=True)
+
     def load_full(self):
         data = self.api.get("/my/spools")
         self._set(data.get("data") or [])
@@ -309,7 +351,9 @@ class SpoolStore:
         self.learn_locations(data.get("data") or [])
         for code in data.get("deleted") or []:
             self.by_code.pop(code, None)
-        self.as_of, self.last_refresh = data.get("as_of") or self.as_of, now
+        self.as_of, self.last_refresh, self.behind = data.get("as_of") or self.as_of, now, None
+        if self.cache_path:
+            save_json(self.cache_path, {"data": list(self.by_code.values()), "as_of": self.as_of})
         log.info("3DFP: %d spool changes since last refresh (quota left %s)", len(data.get("data") or []),
                  self.api.remaining)
         return True
@@ -345,6 +389,8 @@ class LiveWriter:
         self.sent_path = os.path.join(data_dir, "sent.jsonl")
         self.outbox = load_json(self.outbox_path, [])
         self.review = lambda *a, **k: None   # the engine replaces this
+        self.slots = {}                      # the engine's slots
+        self.late = bool(self.outbox)        # updates that waited: check them against 3DFP before sending
         self.next_try, self.fails, self.warned = 0, 0, set()
         hold = cfg["holding_location"].strip().lower()
         self.holding_ok = any(spools.is_at(s, hold) for s in spools.all())
@@ -360,17 +406,47 @@ class LiveWriter:
     def send(self, ops, why, now):
         if not ops:
             return
-        self.outbox.append({"t": hhmmss(now), "why": why, "ops": ops})
+        self.outbox.append({"t": hhmmss(now), "why": why, "ops": ops, "was": {
+            op["short_code"]: (self.spools.get(op["short_code"]) or {}).get("location") for op in ops if op.get("location")}})
         self._save()
         log.info("3DFP update queued (%s): %s", why, json.dumps(ops))
         self.flush(now, force=True)
+
+    def _still_right(self, item):
+        """An update that waited, without the moves to the holding location that aren't right any more: the spool is back in
+        a slot, or it was moved in 3DFP meanwhile."""
+        hold, ops = _loc(self.cfg["holding_location"]), []
+        loaded = {s.get("occupant") for s in self.slots.values() if s.get("occupant")}
+        for op in item["ops"]:
+            code = op["short_code"]
+            if _loc(op.get("location")) == hold:
+                was = (item.get("was") or {}).get(code)
+                if not was and item["why"].startswith("unloaded from "):     # saved by an older version
+                    was = next((s["location"] for s in self.slots.values() if s["label"] == item["why"][14:]), None)
+                now_at = (self.spools.get(code) or {}).get("location")
+                if code in loaded or (was and _loc(now_at) != _loc(was)):
+                    log.info("3DFP update dropped (%s): %s is %s now", item["why"], code,
+                             "in a slot" if code in loaded else "at %s" % now_at)
+                    continue
+            ops.append(op)
+        return dict(item, ops=ops)
 
     def flush(self, now, force=False):
         while self.outbox and (force or now >= self.next_try):
             item = self.outbox[0]
             try:
+                if self.late:
+                    self._check_quota()
+                    if self.spools.api and self.spools.as_of and not self.spools.refresh_if_stale(now, force=True, low_ok=True):
+                        raise Transient("the spool list couldn't be refreshed")
+                    self.outbox = [self._still_right(i) for i in self.outbox]
+                    self.outbox = [i for i in self.outbox if i["ops"]]
+                    self.late = False
+                    self._save()
+                    continue
                 self._deliver(item, now)
             except Transient as e:
+                self.late = not str(e).startswith("holding location")     # nothing to check then: save the request
                 self.next_try = now + self.RETRY[min(self.fails, len(self.RETRY) - 1)]
                 self.fails += 1
                 log.warning("3DFP update not sent (%s); %d batch(es) waiting, retry at %s",
@@ -400,9 +476,12 @@ class LiveWriter:
                 res[i] = r
         return res
 
-    def _request(self, ops):
+    def _check_quota(self):
         if self.api.remaining is not None and self.api.remaining < self.cfg.get("quota_stop", 50):
             raise Transient("monthly quota nearly used (%s left)" % self.api.remaining)
+
+    def _request(self, ops):
+        self._check_quota()
         try:
             return (self.api.patch("/my/spools", ops) or {}).get("data") or []
         except urllib.error.HTTPError as e:
@@ -691,6 +770,7 @@ class Engine:
         self.first_run = st is None
         st = st or {}
         self.slots = st.get("slots", {})
+        writer.slots = self.slots
         self.tags = st.get("tags", {})          # RFID tag_uid, and tray_uuid -> short code
         self.learned = st.get("learned", {})    # "idx|COLOR" -> short code (from your review answers)
         self.review_seq = max(st.get("review_seq", 0), max((i["id"] for i in load_reviews(self.review_path)), default=0))
@@ -1968,7 +2048,11 @@ def cmd_run(args):
         raise SystemExit("No printers in %s" % probe.CONF)
     api = Api()
     spools = SpoolStore(api, os.path.join(DATA, "spools_full.json"), cfg)
-    spools.load_full()
+    try:
+        spools.start(time.time())
+    except Exception as e:
+        log.error("can't start: the spool list couldn't be read from 3DFP (%s)", e)
+        raise
     live = cfg.get("mode") == "live"
     eng = Engine(cfg, spools, make_writer(cfg, api, spools), Notifier(cfg["notify"]), DATA, dry_run=not live)
     if cfg.get("auto_create", True):
@@ -1999,6 +2083,7 @@ def cmd_run(args):
                     eng.on_message(name, msg, time.time())
             except queue.Empty:
                 pass
+            spools.catch_up(time.time())
             eng.tick(time.time())
             reach.tick(time.time())
             feed.tick(time.time())

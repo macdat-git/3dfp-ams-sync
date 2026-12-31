@@ -335,6 +335,84 @@ class Answers(LiveBase):
         self.assertEqual(self.api.data["oUWEq7poM"]["location"], "Shelf: Closet Shelf 3")
 
 
+class OutOfRequests(LiveBase):
+    """2026-12-28: the monthly requests ran out, the PC restarted, and the service didn't start any more."""
+
+    def http(self, code):
+        return urllib.error.HTTPError("u", code, "x", {}, None)
+
+    def test_starts_with_the_saved_list_and_catches_up(self):
+        cache = os.path.join(self.dir, "spools_full.json")
+        shutil.copy(SPOOLS, cache)
+        store = sync.SpoolStore(self.api, cache, self.cfg)
+        real = self.api.get
+        def refuse(path, params=None):
+            raise self.http(429)
+        self.api.get = refuse
+        store.start(1000.0)
+        self.assertGreater(len(store.by_code), 10)
+        store.catch_up(1000.0 + 60)
+        self.api.get = real
+        self.api.changes = [dict(self.api.data["8xNofxbRT"], location="Shelf: New")]
+        self.api.calls.clear()
+        store.catch_up(1000.0 + 600)
+        self.assertEqual(self.api.calls, [], "not asked too often")
+        store.catch_up(1000.0 + 1801)
+        self.assertEqual(store.get("8xNofxbRT")["location"], "Shelf: New")
+        store.catch_up(1000.0 + 9000)
+        self.assertEqual(len(self.api.calls), 1, "up to date: no more requests")
+        again = sync.SpoolStore(None, None, self.cfg)
+        again.load_file(cache)
+        self.assertEqual(again.get("8xNofxbRT")["location"], "Shelf: New", "the saved list follows the changes")
+
+    def test_wrong_key_or_no_saved_list_still_stops(self):
+        for code, cache in ((401, SPOOLS), (429, os.path.join(self.dir, "none.json"))):
+            def refuse(path, params=None):
+                raise self.http(code)
+            self.api.get = refuse
+            with self.assertRaises(urllib.error.HTTPError):
+                sync.SpoolStore(self.api, cache, self.cfg).start(1000.0)
+
+    def test_the_count_of_last_month_is_forgotten(self):
+        q = sync.Quota()
+        self.assertIsNone(q.remaining)
+        q.remaining = 47
+        self.assertEqual(q.remaining, 47)
+        q._month = (2026, 11)
+        self.assertIsNone(q.remaining)
+
+    def wait(self, code="8xNofxbRT", at="Printer: H2C, AMS: C-2"):
+        self.api.data[code]["location"] = at
+        self.spools.by_code[code]["location"] = at
+        self.api.remaining = 47
+        self.api.calls.clear()
+        self.writer.send([{"short_code": code, "location": HOLD}], "unloaded from H2C AMS C-2", 1000.0)
+        self.writer.flush(1000.0 + 3600)
+        self.assertEqual((len(self.writer.outbox), self.api.calls), (1, []), "no request is spent while it waits")
+        self.api.remaining = 900
+
+    def test_a_move_that_waited_is_still_sent(self):
+        self.wait()
+        self.writer.flush(1000.0 + 90000)
+        self.assertEqual((self.writer.outbox, self.api.data["8xNofxbRT"]["location"]), ([], HOLD))
+
+    def test_not_when_the_spool_is_back_in_a_slot(self):
+        self.wait()
+        self.eng.slots["H2C|ams|2|1"] = {"occupant": "8xNofxbRT", "label": "H2C AMS C-2", "location": "Printer: H2C, AMS: C-2"}
+        self.writer.flush(1000.0 + 90000)
+        self.assertEqual((self.writer.outbox, self.api.patches()), ([], []))
+
+    def test_not_when_it_was_moved_in_3dfp_meanwhile(self):
+        for old_version in (False, True):
+            self.wait()
+            if old_version:      # saved without "was"
+                del self.writer.outbox[0]["was"]
+                self.eng.slots["H2C|ams|2|1"] = {"occupant": None, "label": "H2C AMS C-2", "location": "Printer: H2C, AMS: C-2"}
+            self.api.changes = [dict(self.api.data["8xNofxbRT"], location="Printer: P2S, AMS: A-3")]
+            self.writer.flush(1000.0 + 90000 * (2 if old_version else 1))
+            self.assertEqual((self.writer.outbox, self.api.patches()), ([], []))
+
+
 class Plan(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="ams-plan-test-")

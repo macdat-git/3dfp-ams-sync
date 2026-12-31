@@ -143,6 +143,10 @@ still addressed by its name.
 **API quota:** the spool list is refreshed only when a slot changes (changes only, at most every 15 minutes). A swap is one update
 request, and a new spool takes 3 or 4. Below 150 requests left, the refreshes stop; below 50, updates wait in the outbox.
 
+**No requests left:** the service keeps following the printers with the spool list it saved last (also after a restart of the PC), and its
+updates wait. They go out by themselves after the reset on the 1st (00:00 UTC). Before that, it reads the list again and drops moves to the
+holding location that are out of date: the spool is back in a slot, or you moved it in 3DFP.
+
 ## Data
 
 Everything lives in `%APPDATA%\3dfp-ams-sync\`, so no access codes or state end up in the code folder:

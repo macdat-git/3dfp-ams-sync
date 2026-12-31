@@ -235,7 +235,7 @@ The Orca plugin also uses the 1000-request monthly quota (30 used so far this mo
 That's about 330 a month. No timed polling: an hourly poll alone would cost 720.
 
 **Guard:** every response reports the remaining quota. Below 150, the service stops refreshing the spool list and only sends updates.
-Below 50, it queues everything in the outbox and raises a review item.
+Below 50, it queues everything in the outbox and raises a review item. The count is forgotten when a new month starts, so waiting updates go out then.
 
 ## 9. Later (not v1)
 - Set `remaining_grams` from the RFID fill level when a spool is first identified (only if 3DFP shows the full nominal weight).
